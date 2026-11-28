@@ -1,0 +1,1748 @@
+diff --git a/cmake/aurora_pad.cmake b/cmake/aurora_pad.cmake
+index 5790fd0..0ddcb87 100644
+--- a/cmake/aurora_pad.cmake
++++ b/cmake/aurora_pad.cmake
+@@ -1,4 +1,4 @@
+-add_library(aurora_pad STATIC lib/dolphin/pad/pad.cpp)
++add_library(aurora_pad STATIC lib/dolphin/pad/pad.cpp lib/dolphin/pad/clamp.cpp)
+ add_library(aurora::pad ALIAS aurora_pad)
+ set_target_properties(aurora_pad PROPERTIES FOLDER "aurora")
+ 
+diff --git a/lib/dolphin/AR.cpp b/lib/dolphin/AR.cpp
+index ab9306b..69c0cec 100644
+--- a/lib/dolphin/AR.cpp
++++ b/lib/dolphin/AR.cpp
+@@ -1,8 +1,11 @@
+ #include <dolphin/arq.h>
++#include <cstdlib>
++#include <cstring>
++#if !DUSK_PLATFORM_PS3
+ #include "../internal.hpp"
+-#include "dolphin/os.h"
+-
+ static aurora::Module Log("aurora::ar");
++#endif
++#include "dolphin/os.h"
+ 
+ static u32 AR_StackPointer;
+ static u32* AR_BlockLength;
+@@ -17,9 +20,17 @@ static BOOL AR_init_flag;
+ // and using a simple bump allocator (matching ARAlloc behavior on real hardware).
+ static u8* sAramBuffer = nullptr;
+ 
++static u32 aramSize() {
++#if DUSK_PLATFORM_PS3
++  return 16 * 1024 * 1024;
++#else
++  return aurora::g_config.mem2Size;
++#endif
++}
++
+ // Convert an ARAM "address" (offset) to a real host pointer
+ static u8* aramToHost(u32 aramAddr) {
+-  if (!sAramBuffer || aramAddr >= aurora::g_config.mem2Size) {
++  if (!sAramBuffer || aramAddr >= aramSize()) {
+     return nullptr;
+   }
+   return sAramBuffer + aramAddr;
+@@ -53,21 +64,30 @@ u32 ARFree(u32* length) {
+ BOOL ARCheckInit(void) { return AR_init_flag; }
+ 
+ u32 ARInit(u32* stack_index_addr, u32 num_entries) {
+-  if (aurora::g_config.mem2Size == 0) {
++  const auto size = aramSize();
++#if !DUSK_PLATFORM_PS3
++  if (size == 0) {
+     Log.warn("ARInit called but no mem2Size specified in AuroraConfig. ARAM will not be available!");
+     return 0;
+   }
++#endif
+ 
+   if (AR_init_flag == TRUE) {
+     return ARAM_STACK_START;
+   }
+ 
+-  sAramBuffer = (u8*)calloc(1, aurora::g_config.mem2Size);
++  sAramBuffer = static_cast<u8*>(std::calloc(1, size));
++#if DUSK_PLATFORM_PS3
++  if (!sAramBuffer) {
++    OSPanic(__FILE__, __LINE__, "Failed to allocate ARAM");
++  }
++#else
+   if (sAramBuffer) {
+-    Log.debug("Initialized 0x{:X} bytes of ARAM!", aurora::g_config.mem2Size);
++    Log.debug("Initialized 0x{:X} bytes of ARAM!", size);
+   } else {
+     Log.fatal("Failed to allocate ARAM!");
+   }
++#endif
+ 
+   AR_StackPointer = ARAM_STACK_START;
+   AR_FreeBlocks = num_entries;
+@@ -77,7 +97,7 @@ u32 ARInit(u32* stack_index_addr, u32 num_entries) {
+   return AR_StackPointer;
+ }
+ 
+-u32 ARGetSize(void) { return aurora::g_config.mem2Size; }
++u32 ARGetSize(void) { return aramSize(); }
+ 
+ #if !defined(_MSC_VER)
+ #pragma mark ARQ
+@@ -90,14 +110,14 @@ void ARQPostRequest(ARQRequest* request, u32 owner, u32 type, u32 priority, uint
+     // Main RAM -> ARAM: source is a host pointer (cast to u32), dest is an ARAM offset
+     u8* hostSrc = (u8*)(uintptr_t)source;
+     u8* aramDst = aramToHost(dest);
+-    if (aramDst && hostSrc) {
++    if (aramDst && hostSrc && length <= aramSize() - dest) {
+       memcpy(aramDst, hostSrc, length);
+     }
+   } else {
+     // ARAM -> Main RAM: source is an ARAM offset, dest is a host pointer (cast to u32)
+     u8* aramSrc = aramToHost(source);
+     u8* hostDst = (u8*)(uintptr_t)dest;
+-    if (aramSrc && hostDst) {
++    if (aramSrc && hostDst && length <= aramSize() - source) {
+       memcpy(hostDst, aramSrc, length);
+     }
+   }
+diff --git a/lib/dolphin/gd/GDBase.cpp b/lib/dolphin/gd/GDBase.cpp
+index da0bdb5..84e10f7 100644
+--- a/lib/dolphin/gd/GDBase.cpp
++++ b/lib/dolphin/gd/GDBase.cpp
+@@ -1,6 +1,8 @@
+ #include <dolphin/gd.h>
+ #include <dolphin/os.h>
++#if !AURORA_RSX_GX
+ #include "gd.hpp"
++#endif
+ 
+ GDLObj* __GDCurrentDL = NULL;
+ static GDOverflowCb overflowcb = NULL;
+@@ -33,7 +35,11 @@ void GDOverflowed(void) {
+     if (overflowcb) {
+         (*overflowcb)();
+     } else {
++#if AURORA_RSX_GX
++        OSPanic(__FILE__, __LINE__, "GDWrite: display list overflowed");
++#else
+         Log.fatal("GDWrite: display list overflowed");
++#endif
+     }
+ }
+ 
+diff --git a/lib/dolphin/gd/GDGeometry.cpp b/lib/dolphin/gd/GDGeometry.cpp
+index 796c954..d59b313 100644
+--- a/lib/dolphin/gd/GDGeometry.cpp
++++ b/lib/dolphin/gd/GDGeometry.cpp
+@@ -3,7 +3,11 @@
+ #include <dolphin/os.h>
+ 
+ #include "dolphin/gx/GXAurora.h"
++#if AURORA_RSX_GX
++#include "../../gx/fifo.hpp"
++#else
+ #include "gd.hpp"
++#endif
+ 
+ void GDSetVtxDescv(const GXVtxDescList* attrPtr) {
+     u32 nnorms = 0;
+@@ -256,20 +260,37 @@ void GDSetArraySized(GXAttr attr, void* base_ptr, u32 size, u8 stride, bool le)
+ 
+   assert((cpAttr & ~0xF) == 0);
+ 
++#if AURORA_RSX_GX
++  GDWriteCPCmd(cpAttr + CP_REG_ARRAYBASE_ID, aurora::gx::fifo::native_array_base(base_ptr, size, le));
++#else
+   GDWriteAuroraCmd(cpAttr + GX_AURORA_LOAD_ARRAYBASE);
+   GDWrite_u64((u64)base_ptr);
+   GDWrite_u32(size);
+   GDWrite_u8(le ? 1 : 0);
++#endif
+ 
+   GDWriteCPCmd(cpAttr + CP_REG_ARRAYSTRIDE_ID, stride);
+ }
+ 
+-void GDSetArray(GXAttr, void*, u8) { Log.fatal("GDSetArray is not supported on Aurora"); }
++#if AURORA_RSX_GX
++void GDSetArray(GXAttr attr, void* base, u8 stride) { GDSetArraySized(attr, base, 0, stride, false); }
+ 
++void GDSetArrayRaw(GXAttr attr, u32 address, u8 stride) {
++    const auto index = attr == GX_VA_NBT ? GX_VA_NRM - GX_VA_POS : attr - GX_VA_POS;
++    GDWriteCPCmd(CP_REG_ARRAYBASE_ID + index, address);
++    GDWriteCPCmd(CP_REG_ARRAYSTRIDE_ID + index, stride);
++}
++#else
++void GDSetArray(GXAttr, void*, u8) { Log.fatal("GDSetArray is not supported on Aurora"); }
+ void GDSetArrayRaw(GXAttr, u32, u8) { Log.fatal("GDSetArrayRaw is not supported on Aurora"); }
++#endif
+ 
+ void GDPatchArrayPtr(void* base_ptr) {
++#if AURORA_RSX_GX
++    GDWrite_u32(aurora::gx::fifo::native_array_base(base_ptr, 0, false));
++#else
+     GDWrite_u32(OSCachedToPhysical(base_ptr));
++#endif
+ }
+ 
+ void GDSetTexCoordGen(GXTexCoordID dst_coord, GXTexGenType func, GXTexGenSrc src_param, u8 normalize, u32 postmtx) {
+diff --git a/lib/dolphin/gx/GXBump.cpp b/lib/dolphin/gx/GXBump.cpp
+index ba975dd..b7acb68 100644
+--- a/lib/dolphin/gx/GXBump.cpp
++++ b/lib/dolphin/gx/GXBump.cpp
+@@ -1,4 +1,9 @@
++#if defined(AURORA_PPU_GX)
++#include <cassert>
++#define CHECK(condition, ...) assert(condition)
++#else
+ #include "gx.hpp"
++#endif
+ #include "__gx.h"
+ 
+ extern "C" {
+diff --git a/lib/dolphin/gx/GXCull.cpp b/lib/dolphin/gx/GXCull.cpp
+index 0611778..58ae807 100644
+--- a/lib/dolphin/gx/GXCull.cpp
++++ b/lib/dolphin/gx/GXCull.cpp
+@@ -1,4 +1,3 @@
+-#include "gx.hpp"
+ #include "__gx.h"
+ 
+ extern "C" {
+@@ -19,7 +18,14 @@ void GXSetScissor(u32 left, u32 top, u32 width, u32 height) {
+   __gx->bpSent = 1;
+ }
+ 
+-// TODO GXSetScissorBoxOffset
++#if AURORA_RSX_GX
++void GXSetScissorBoxOffset(s32 xOffset, s32 yOffset) {
++  const auto x = (static_cast<u32>(xOffset + 342) >> 1) & 1023;
++  const auto y = (static_cast<u32>(yOffset + 342) >> 1) & 1023;
++  GX_WRITE_RAS_REG(0x59000000 | (y << 10) | x);
++  __gx->bpSent = 0;
++}
++#endif
+ 
+ void GXSetCullMode(GXCullMode mode) {
+   // Swap front/back to match hardware convention
+diff --git a/lib/dolphin/gx/GXDispList.cpp b/lib/dolphin/gx/GXDispList.cpp
+index 5bf9460..e939377 100644
+--- a/lib/dolphin/gx/GXDispList.cpp
++++ b/lib/dolphin/gx/GXDispList.cpp
+@@ -1,4 +1,9 @@
++#if defined(AURORA_PPU_GX)
++#include <cassert>
++#define CHECK(condition, ...) assert(condition)
++#else
+ #include "gx.hpp"
++#endif
+ #include "__gx.h"
+ 
+ #include "../../gx/fifo.hpp"
+@@ -7,6 +12,11 @@
+ 
+ static __GXData_struct sSavedGXData;
+ 
++#if defined(AURORA_PPU_GX)
++// PS3: the list's GX physical address, or 0 to copy it into the FIFO (unmapped memory, or the cache A/B off).
++extern "C" u32 ps3_gx_call_list_address(const void* data, u32 size);
++#endif
++
+ extern "C" {
+ void GXBeginDisplayList(void* list, u32 size) {
+   CHECK(!aurora::gx::fifo::in_display_list(), "Display list began twice!");
+@@ -47,6 +57,9 @@ u32 GXEndDisplayList() {
+ }
+ 
+ void GXCallDisplayList(const void* data, u32 nbytes) {
++  if (nbytes == 0) {
++    return;
++  }
+   // Flush any pending dirty state before calling
+   if (__gx->dirtyState != 0) {
+     __GXSetDirtyState();
+@@ -57,6 +70,20 @@ void GXCallDisplayList(const void* data, u32 nbytes) {
+     __GXSendFlushPrim();
+   }
+ 
++#if defined(AURORA_PPU_GX)
++  // A real CALL_DL, as the GameCube's GX sends: the GP reads the list from memory, and the RSX backend's display
++  // list cache converts its vertices once and draws them from local memory afterwards. Copying the bytes into the
++  // FIFO (below) made the GP decode every strip of every model again each frame.
++  if (!aurora::gx::fifo::in_display_list()) {
++    if (const u32 address = ps3_gx_call_list_address(data, nbytes); address != 0) {
++      aurora::gx::fifo::write_u8(0x40);
++      aurora::gx::fifo::write_u32(address);
++      aurora::gx::fifo::write_u32(nbytes);
++      aurora::gx::fifo::publish();
++      return;
++    }
++  }
++#endif
+   // Write display list contents to the FIFO
+   aurora::gx::fifo::write_data(data, nbytes);
+   aurora::gx::fifo::publish();
+diff --git a/lib/dolphin/gx/GXExtra.cpp b/lib/dolphin/gx/GXExtra.cpp
+index a508d2a..dece15e 100644
+--- a/lib/dolphin/gx/GXExtra.cpp
++++ b/lib/dolphin/gx/GXExtra.cpp
+@@ -1,30 +1,40 @@
++#if AURORA_RSX_GX
++#include "../../gx/texture_object.hpp"
++#else
+ #include "gx.hpp"
++#endif
+ #include "__gx.h"
+ #include "dolphin/gx/GXAurora.h"
+ 
+ extern "C" {
+ void GXDestroyTexObj(GXTexObj* obj_) {
+   auto* obj = reinterpret_cast<GXTexObj_*>(obj_);
++#if !AURORA_RSX_GX
+   if (obj->texObjId != 0) {
+     GX_WRITE_AURORA(GX_AURORA_DESTROY_TEXOBJ);
+     GX_WRITE_U32(obj->texObjId);
+   }
++#endif
+   obj->texObjId = 0;
+ }
+ 
+ void GXDestroyTlutObj(GXTlutObj* obj_) {
+   auto* obj = reinterpret_cast<GXTlutObj_*>(obj_);
++#if !AURORA_RSX_GX
+   if (obj->tlutObjId != 0) {
+     GX_WRITE_AURORA(GX_AURORA_DESTROY_TLUT);
+     GX_WRITE_U32(obj->tlutObjId);
+   }
++#endif
+   obj->tlutObjId = 0;
+ }
+ 
++#if !AURORA_RSX_GX
+ void GXDestroyCopyTex(void* dest) {
+   if (dest != nullptr) {
+     GX_WRITE_AURORA(GX_AURORA_DESTROY_COPY_TEX);
+     GX_WRITE_U64(reinterpret_cast<u64>(dest));
+   }
+ }
++#endif
+ }
+diff --git a/lib/dolphin/gx/GXFifo.cpp b/lib/dolphin/gx/GXFifo.cpp
+index ab86547..79afc8f 100644
+--- a/lib/dolphin/gx/GXFifo.cpp
++++ b/lib/dolphin/gx/GXFifo.cpp
+@@ -1,4 +1,4 @@
+-#include "gx.hpp"
++#include <dolphin/gx.h>
+ 
+ extern "C" {
+ 
+diff --git a/lib/dolphin/gx/GXFrameBuffer.cpp b/lib/dolphin/gx/GXFrameBuffer.cpp
+index 8a3d428..8b435df 100644
+--- a/lib/dolphin/gx/GXFrameBuffer.cpp
++++ b/lib/dolphin/gx/GXFrameBuffer.cpp
+@@ -68,66 +68,7 @@ void copy_tex(const void* dest, GXBool clear) noexcept {
+ } // namespace aurora::gx
+ 
+ extern "C" {
+-GXRenderModeObj GXNtsc480IntDf = {
+-    VI_TVMODE_NTSC_INT,
+-    640,
+-    480,
+-    480,
+-    40,
+-    0,
+-    640,
+-    480,
+-    VI_XFBMODE_DF,
+-    0,
+-    0,
+-    {6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6},
+-    {8, 8, 10, 12, 10, 8, 8},
+-};
+-GXRenderModeObj GXNtsc480Int = {
+-    VI_TVMODE_NTSC_INT,
+-    640,
+-    480,
+-    480,
+-    40,
+-    0,
+-    640,
+-    480,
+-    VI_XFBMODE_DF,
+-    0,
+-    0,
+-    {6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6},
+-    {0, 0, 21, 22, 21, 0, 0},
+-};
+-GXRenderModeObj GXPal528IntDf = {
+-    VI_TVMODE_PAL_INT,
+-    704,
+-    528,
+-    480,
+-    40,
+-    0,
+-    640,
+-    480,
+-    VI_XFBMODE_DF,
+-    0,
+-    0,
+-    {6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6},
+-    {8, 8, 10, 12, 10, 8, 8},
+-};
+-GXRenderModeObj GXMpal480IntDf = {
+-    VI_TVMODE_PAL_INT,
+-    640,
+-    480,
+-    480,
+-    40,
+-    0,
+-    640,
+-    480,
+-    VI_XFBMODE_DF,
+-    0,
+-    0,
+-    {6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6},
+-    {8, 8, 10, 12, 10, 8, 8},
+-};
++#include "render_modes.inc"
+ 
+ void GXAdjustForOverscan(GXRenderModeObj* rmin, GXRenderModeObj* rmout, u16 hor, u16 ver) {
+   const GXRenderModeObj in = *rmin;
+diff --git a/lib/dolphin/gx/GXGeometry.cpp b/lib/dolphin/gx/GXGeometry.cpp
+index fc0e27e..d378ad3 100644
+--- a/lib/dolphin/gx/GXGeometry.cpp
++++ b/lib/dolphin/gx/GXGeometry.cpp
+@@ -1,4 +1,9 @@
++#if defined(AURORA_PPU_GX)
++#include <cassert>
++#define CHECK(condition, ...) assert(condition)
++#else
+ #include "gx.hpp"
++#endif
+ #include "__gx.h"
+ #include "dolphin/gd/GDGeometry.h"
+ 
+@@ -225,10 +230,14 @@ void GXSetArray(GXAttr attr, const void* data, u32 size, u8 stride, bool le) {
+   assert((cpIdx & ~0xF) == 0);
+ 
+   // Write array base
++#if AURORA_RSX_GX
++  GX_WRITE_CP_REG(CP_REG_ARRAYBASE_ID | cpIdx, aurora::gx::fifo::native_array_base(data, size, le));
++#else
+   GX_WRITE_AURORA(GX_AURORA_LOAD_ARRAYBASE | cpIdx);
+   GX_WRITE_U64(reinterpret_cast<u64>(data));
+   GX_WRITE_U32(size);
+   GX_WRITE_U8(le ? 1 : 0);
++#endif
+ 
+   // Write array stride
+   GX_WRITE_CP_REG(CP_REG_ARRAYSTRIDE_ID | cpIdx, stride);
+diff --git a/lib/dolphin/gx/GXLighting.cpp b/lib/dolphin/gx/GXLighting.cpp
+index 4a88255..2961ff1 100644
+--- a/lib/dolphin/gx/GXLighting.cpp
++++ b/lib/dolphin/gx/GXLighting.cpp
+@@ -1,5 +1,13 @@
++#if defined(AURORA_PPU_GX)
++#include <cassert>
++#include <cmath>
++#include "../../gx/light.hpp"
++#define CHECK(condition, ...) assert(condition)
++#else
+ #include "gx.hpp"
++#endif
+ #include "__gx.h"
++#include <numbers>
+ 
+ extern "C" {
+ void GXInitLightAttn(GXLightObj* light_, float a0, float a1, float a2, float k0, float k1, float k2) {
+@@ -31,7 +39,7 @@ void GXInitLightSpot(GXLightObj* light_, float cutoff, GXSpotFn spotFn) {
+     spotFn = GX_SP_OFF;
+   }
+ 
+-  float cr = std::cos((cutoff * M_PIF) / 180.f);
++  float cr = std::cos((cutoff * std::numbers::pi_v<float>) / 180.f);
+   float a0 = 1.f;
+   float a1 = 0.f;
+   float a2 = 0.f;
+diff --git a/lib/dolphin/gx/GXManage.cpp b/lib/dolphin/gx/GXManage.cpp
+index 7e62821..4526766 100644
+--- a/lib/dolphin/gx/GXManage.cpp
++++ b/lib/dolphin/gx/GXManage.cpp
+@@ -1,4 +1,6 @@
++#if !AURORA_RSX_GX
+ #include "gx.hpp"
++#endif
+ #include "__gx.h"
+ 
+ #include "../../gx/fifo.hpp"
+@@ -163,7 +165,9 @@ GXFifoObj* GXInit(void* base, u32 size) {
+   GXSetCullMode(GX_CULL_BACK);
+   GXSetClipMode(GX_CLIP_ENABLE);
+   GXSetScissor(0, 0, rmode->fbWidth, rmode->efbHeight);
+-  // GXSetScissorBoxOffset(0, 0);
++#if AURORA_RSX_GX
++  GXSetScissorBoxOffset(0, 0);
++#endif
+ 
+   GXSetNumChans(0);
+   GXSetChanCtrl(GX_COLOR0A0, GX_DISABLE, GX_SRC_REG, GX_SRC_VTX, GX_LIGHT_NULL, GX_DF_NONE, GX_AF_NONE);
+@@ -264,13 +268,20 @@ GXFifoObj* GXInit(void* base, u32 size) {
+ void GXDrawDone() {
+   GXFlush();
+   GX_WRITE_RAS_REG(kDrawDoneCommand);
++#if AURORA_RSX_GX
++  aurora::gx::fifo::native_draw_done();
++#else
+   aurora::gx::fifo::drain();
++#endif
+ }
+ 
+ void GXSetDrawDone() {
+   GXFlush();
+   GX_WRITE_RAS_REG(kDrawDoneCommand);
+   aurora::gx::fifo::publish();
++#if AURORA_RSX_GX
++  aurora::gx::fifo::native_draw_done();
++#endif
+ }
+ 
+ GXDrawDoneCallback GXSetDrawDoneCallback(GXDrawDoneCallback cb) { return aurora::gx::fifo::set_draw_done_callback(cb); }
+diff --git a/lib/dolphin/gx/GXPixel.cpp b/lib/dolphin/gx/GXPixel.cpp
+index 952c56b..4c1ef41 100644
+--- a/lib/dolphin/gx/GXPixel.cpp
++++ b/lib/dolphin/gx/GXPixel.cpp
+@@ -1,4 +1,8 @@
++#if defined(AURORA_PPU_GX)
++#include <dolphin/os.h>
++#else
+ #include "gx.hpp"
++#endif
+ #include "__gx.h"
+ 
+ #include <cmath>
+@@ -193,7 +197,11 @@ void GXSetPixelFmt(GXPixelFmt pix_fmt, GXZFmt16 z_fmt) {
+     hwPixelFmt = 5;
+     break;
+   default:
++#if defined(AURORA_PPU_GX)
++    OSPanic(__FILE__, __LINE__, "GXSetPixelFmt: unsupported pixel format %u", static_cast<u32>(pix_fmt));
++#else
+     UNLIKELY FATAL("GXSetPixelFmt: unsupported pixel format {}", static_cast<u32>(pix_fmt));
++#endif
+   }
+ 
+   SET_REG_FIELD(0, __gx->peCtrl, 3, 0, hwPixelFmt);
+diff --git a/lib/dolphin/gx/GXTev.cpp b/lib/dolphin/gx/GXTev.cpp
+index 5b88284..46a3f63 100644
+--- a/lib/dolphin/gx/GXTev.cpp
++++ b/lib/dolphin/gx/GXTev.cpp
+@@ -1,4 +1,9 @@
++#if defined(AURORA_PPU_GX)
++#include <cassert>
++#define CHECK(condition, ...) assert(condition)
++#else
+ #include "gx.hpp"
++#endif
+ #include "__gx.h"
+ 
+ extern "C" {
+diff --git a/lib/dolphin/gx/GXTexture.cpp b/lib/dolphin/gx/GXTexture.cpp
+index 04f97f5..4619408 100644
+--- a/lib/dolphin/gx/GXTexture.cpp
++++ b/lib/dolphin/gx/GXTexture.cpp
+@@ -1,13 +1,19 @@
++#if AURORA_RSX_GX
++#include "../../gx/texture_object.hpp"
++#include <cstring>
++#include <stdexcept>
++#define FATAL(reason) throw std::logic_error(reason)
++#else
+ #include "gx.hpp"
++#include "../../gfx/texture.hpp"
++#include "tracy/Tracy.hpp"
++#endif
+ #include "__gx.h"
+ 
+-#include "../../gfx/texture.hpp"
+ #include "dolphin/gx/GXAurora.h"
+ 
+ #include <algorithm>
+ 
+-#include "tracy/Tracy.hpp"
+-
+ namespace {
+ constexpr u8 GXTexMode0Ids[8] = {0x80, 0x81, 0x82, 0x83, 0xA0, 0xA1, 0xA2, 0xA3};
+ constexpr u8 GXTexMode1Ids[8] = {0x84, 0x85, 0x86, 0x87, 0xA4, 0xA5, 0xA6, 0xA7};
+@@ -77,6 +83,27 @@ void init_texobj_common(GXTexObj_& obj, const void* data, u16 width, u16 height,
+   obj.data = data;
+ }
+ 
++#if AURORA_RSX_GX
++std::array<GXTlutFmt, 20> loadedTlutFormats{};
++
++extern "C" u32 ps3_gx_texture_address(const void* data, u32 size);
++
++u32 image_address(const void* data, u32 size) {
++  const auto address = ps3_gx_texture_address(data, size);
++  if ((address & 31u) != 0) {
++    FATAL("GX texture data must be aligned to 32 bytes");
++  }
++  return address >> 5;
++}
++
++u32 tlut_offset(u32 slot) {
++  if (slot >= loadedTlutFormats.size()) {
++    FATAL("GX TLUT slot is out of range");
++  }
++  // Default GX regions at 0xC0000 for small TLUTs and 0xE0000 for big TLUTs.
++  return slot < 16 ? 0x200 + slot * 16 : 0x300 + (slot - 16) * 64;
++}
++#else
+ void emit_loaded_texobj_metadata(const GXTexObj_& obj, GXTexMapID id) {
+   GX_WRITE_AURORA(GX_AURORA_LOAD_TEXOBJ);
+   GX_WRITE_U8(static_cast<u8>(id));
+@@ -99,6 +126,7 @@ void emit_loaded_tlut_metadata(const GXTlutObj_& obj, u32 idx) {
+   GX_WRITE_U32(obj.tlutObjId);
+   GX_WRITE_U32(obj.tlutDataVersion);
+ }
++#endif
+ } // namespace
+ 
+ extern "C" {
+@@ -214,6 +242,11 @@ void GXLoadTexObj(GXTexObj* obj_, GXTexMapID id) {
+   SET_REG_FIELD(0, image1, 8, 24, GXTexImage1Ids[id]);
+   SET_REG_FIELD(0, image2, 8, 24, GXTexImage2Ids[id]);
+   SET_REG_FIELD(0, obj->image3, 8, 24, GXTexImage3Ids[id]);
++#if AURORA_RSX_GX
++  const auto bytes = GXGetTexBufferSize(obj->width(), obj->height(), obj->format(),
++                                        obj->has_mips(), obj->mip_count());
++  SET_REG_FIELD(0, obj->image3, 24, 0, image_address(obj->data, bytes));
++#endif
+ 
+   GX_WRITE_RAS_REG(obj->mode0);
+   GX_WRITE_RAS_REG(obj->mode1);
+@@ -224,7 +257,13 @@ void GXLoadTexObj(GXTexObj* obj_, GXTexMapID id) {
+ 
+   if ((obj->flags & 2) == 0) {
+     u32 tlut = 0;
++#if AURORA_RSX_GX
++    const auto slot = static_cast<u32>(obj->tlut);
++    SET_REG_FIELD(0, tlut, 10, 0, tlut_offset(slot));
++    SET_REG_FIELD(0, tlut, 2, 10, loadedTlutFormats[slot]);
++#else
+     SET_REG_FIELD(0, tlut, 10, 0, static_cast<u32>(obj->tlut));
++#endif
+     SET_REG_FIELD(0, tlut, 8, 24, GXTexTlutIds[id]);
+     GX_WRITE_RAS_REG(tlut);
+   }
+@@ -234,7 +273,9 @@ void GXLoadTexObj(GXTexObj* obj_, GXTexMapID id) {
+   __gx->dirtyState |= 1;
+   __gx->bpSent = 1;
+ 
++#if !AURORA_RSX_GX
+   emit_loaded_texobj_metadata(*obj, id);
++#endif
+ }
+ 
+ u32 GXGetTexBufferSize(u16 width, u16 height, u32 fmt, GXBool mips, u8 maxLod) {
+@@ -326,6 +367,16 @@ void GXInitTlutObjData(GXTlutObj* obj_, const void* data) {
+ 
+ void GXLoadTlut(const GXTlutObj* obj_, u32 idx) {
+   auto* obj = reinterpret_cast<const GXTlutObj_*>(obj_);
++#if AURORA_RSX_GX
++  const auto offset = tlut_offset(idx);
++  const auto blocks = (obj->numEntries + 15u) / 16u;
++  if (blocks > (idx < 16 ? 0x2000u : 0x8000u) / 32u) {
++    FATAL("GX TLUT does not fit its region");
++  }
++  GX_WRITE_RAS_REG(0x64000000 | image_address(obj->data, blocks * 32));
++  GX_WRITE_RAS_REG(0x65000000 | offset | (blocks << 10));
++  loadedTlutFormats[idx] = obj->format;
++#else
+   __GXFlushTextureState();
+   GX_WRITE_RAS_REG(obj->loadTlut0);
+ 
+@@ -337,6 +388,7 @@ void GXLoadTlut(const GXTlutObj* obj_, u32 idx) {
+   __GXFlushTextureState();
+ 
+   emit_loaded_tlut_metadata(*obj, idx);
++#endif
+ }
+ 
+ // TODO GXInitTexCacheRegion
+@@ -345,6 +397,10 @@ void GXLoadTlut(const GXTlutObj* obj_, u32 idx) {
+ // TODO GXInvalidateTexRegion
+ 
+ void GXInvalidateTexAll() {
++#if AURORA_RSX_GX
++  GX_WRITE_RAS_REG(0x66001000);
++  GX_WRITE_RAS_REG(0x66001100);
++#endif
+   // no-op?
+ }
+ 
+@@ -384,7 +440,9 @@ void GXSetTexCoordBias(GXTexCoordID coord, GXBool s_enable, GXBool t_enable) {
+ }
+ 
+ void __GXFlushTextureState() {
++#if !AURORA_RSX_GX
+   GX_WRITE_RAS_REG(__gx->bpMask);
++#endif
+   __gx->bpSent = 1;
+ }
+ }
+diff --git a/lib/dolphin/gx/GXTransform.cpp b/lib/dolphin/gx/GXTransform.cpp
+index f443204..79a7a5e 100644
+--- a/lib/dolphin/gx/GXTransform.cpp
++++ b/lib/dolphin/gx/GXTransform.cpp
+@@ -1,4 +1,10 @@
++#if defined(AURORA_PPU_GX)
++#include <cassert>
++#include <cstdio>
++#define CHECK(condition, ...) assert(condition)
++#else
+ #include "gx.hpp"
++#endif
+ #include "__gx.h"
+ #include "dolphin/mtx/GeoTypes.h"
+ 
+@@ -12,7 +18,7 @@ static inline void CacheProjectionVector(const f32* ptr, GXProjectionType type)
+ extern "C" {
+ 
+ void GXSetProjection(const void* mtx_, GXProjectionType type) {
+-  const auto& mtx = *reinterpret_cast<const aurora::Mat4x4<float>*>(mtx_);
++  const auto* mtx = static_cast<const f32 (*)[4]>(mtx_);
+   const f32 projVec[] = {
+       static_cast<f32>(type == GX_ORTHOGRAPHIC),
+       mtx[0][0],
+@@ -140,13 +146,21 @@ void GXSetViewportJitter(float left, float top, float width, float height, float
+ 
+   sx = width / 2.0f;
+   sy = -height / 2.0f;
+-  ox = 340.0f + (left + width / 2.0f);
+-  oy = 340.0f + (top + height / 2.0f);
++#if AURORA_RSX_GX
++  constexpr f32 origin = 342.0f;
++#else
++  constexpr f32 origin = 340.0f;
++#endif
++  ox = origin + (left + width / 2.0f);
++  oy = origin + (top + height / 2.0f);
+   zmin = 1.6777215e7f * nearZ;
+   zmax = 1.6777215e7f * farZ;
+   sz = zmax - zmin;
+   oz = zmax;
+ 
++#if AURORA_RSX_GX
++  { static int n = 0; if (n < 40) { ++n; std::printf("GXDBG viewport %.1f %.1f %.1f %.1f\n", left, top, width, height); } }
++#endif
+   __gx->vpLeft = left;
+   __gx->vpTop = top;
+   __gx->vpWd = width;
+diff --git a/lib/dolphin/gx/GXVert.cpp b/lib/dolphin/gx/GXVert.cpp
+index 789ed14..56d25c4 100644
+--- a/lib/dolphin/gx/GXVert.cpp
++++ b/lib/dolphin/gx/GXVert.cpp
+@@ -1,6 +1,24 @@
++#if defined(AURORA_PPU_GX)
++#include <cassert>
++#include <cstdio>
++#include <cstdlib>
++
++#define CHECK(condition, ...) assert(condition)
++#define AURORA_ASSERT(condition, message) \
++  do {                                    \
++    if (!(condition)) {                   \
++      std::fputs(message "\n", stderr);    \
++      std::abort();                       \
++    }                                     \
++  } while (false)
++#else
+ #include "gx.hpp"
++#endif
+ #include "__gx.h"
+ #include "../../gx/fifo.hpp"
++#if AURORA_RSX_GX
++#include "reference_gx.h"
++#endif
+ 
+ namespace {
+ // Track vertex count between GXBegin/GXEnd for mismatch detection
+@@ -10,6 +28,9 @@ bool sInBegin = false;
+ // GX_AUTO: offset of the u32 byte-length placeholder to patch in GXEnd
+ u32 sBeginSizeOffset = 0;
+ bool sBeginAuto = false;
++#if AURORA_RSX_GX
++u8 sBeginFormat = 0;
++#endif
+ 
+ void pre_begin() {
+   CHECK(!sInBegin, "GXBegin: called without matching GXEnd");
+@@ -20,7 +41,7 @@ void pre_begin() {
+   }
+ 
+   // Flush pending primitives if needed
+-  if (*reinterpret_cast<u32*>(&__gx->vNum) != 0) {
++  if (__gx->vNum != 0 || __gx->bpSent != 0) {
+     __GXSendFlushPrim();
+   }
+ }
+@@ -40,11 +61,19 @@ void GXBegin(GXPrimitive primitive, GXVtxFmt vtxFmt, u16 nVerts) {
+   const u8 drawCmd = static_cast<u8>(vtxFmt) | static_cast<u8>(primitive);
+   sBeginAuto = nVerts == GX_AUTO;
+   if (sBeginAuto) {
++#if AURORA_RSX_GX
++    AURORA_ASSERT(!aurora::gx::fifo::in_display_list(), "GX_AUTO cannot record into a display list");
++    GX_WRITE_U8(drawCmd);
++    sBeginSizeOffset = aurora::gx::fifo::get_buffer_size();
++    GX_WRITE_U16(0);
++    sBeginFormat = vtxFmt;
++#else
+     AURORA_ASSERT(!aurora::gx::fifo::in_display_list(), "GXBegin: GX_AUTO not supported in display lists");
+     GX_WRITE_AURORA(GX_AURORA_DRAW_SIZED);
+     GX_WRITE_U8(drawCmd);
+     sBeginSizeOffset = aurora::gx::fifo::get_buffer_size();
+     GX_WRITE_U32(0);
++#endif
+   } else {
+     GX_WRITE_U8(drawCmd);
+     GX_WRITE_U16(nVerts);
+@@ -77,13 +106,26 @@ void GXEnd() {
+   if (sInBegin) {
+     u32 bytesWritten = aurora::gx::fifo::get_buffer_size() - sBeginFifoSize;
+     if (sBeginAuto) {
++#if AURORA_RSX_GX
++      const u32 vertexSize = ps3_gx_vertex_size(__gx->vcdLo, __gx->vcdHi, __gx->vatA[sBeginFormat],
++                                                __gx->vatB[sBeginFormat], __gx->vatC[sBeginFormat]);
++      AURORA_ASSERT(vertexSize != 0 && bytesWritten % vertexSize == 0 && bytesWritten / vertexSize <= 0xffff,
++                    "GX_AUTO vertex data has an invalid size");
++      aurora::gx::fifo::patch_u16(sBeginSizeOffset, bytesWritten / vertexSize);
++#else
+       aurora::gx::fifo::patch_u32(sBeginSizeOffset, bytesWritten);
++#endif
+       sBeginAuto = false;
+     } else if (sBeginNVerts > 0 && bytesWritten > 0) {
+       // We don't know the vertex size without processing the FIFO for vtxFmt changes
+       // so this is just a best-effort check to find obvious issues
+       if (bytesWritten % sBeginNVerts != 0) {
++#if defined(AURORA_PPU_GX)
++        std::fprintf(stderr, "GXEnd: vertex data not evenly divisible: %u bytes for %u vertices\n",
++                     bytesWritten, static_cast<unsigned>(sBeginNVerts));
++#else
+         Log.warn("GXEnd: vertex data not evenly divisible: {} bytes for {} vertices", bytesWritten, sBeginNVerts);
++#endif
+       }
+     }
+     sInBegin = false;
+diff --git a/lib/dolphin/os/OSAddress.cpp b/lib/dolphin/os/OSAddress.cpp
+index 8ca1b4a..003cf6d 100644
+--- a/lib/dolphin/os/OSAddress.cpp
++++ b/lib/dolphin/os/OSAddress.cpp
+@@ -13,8 +13,11 @@
+ #endif
+ 
+ void* OSPhysicalToCached(u32 paddr) {
+-  assert (paddr <= aurora::g_config.mem1Size);
+-  return POINTER_ADD(MEM1Start, paddr);
++  if (MEM1Start == nullptr) {
++    return nullptr;
++  }
++  assert(paddr <= static_cast<u8*>(MEM1End) - static_cast<u8*>(MEM1Start));
++  return static_cast<u8*>(MEM1Start) + paddr;
+ }
+ 
+ void* OSPhysicalToUncached(u32 paddr) {
+diff --git a/lib/dolphin/os/OSCache.cpp b/lib/dolphin/os/OSCache.cpp
+index 7d8815c..b6dd3b4 100644
+--- a/lib/dolphin/os/OSCache.cpp
++++ b/lib/dolphin/os/OSCache.cpp
+@@ -16,6 +16,21 @@ u32 copy_data(void* dest, const void* src, u32 nBytes) {
+ } // namespace
+ 
+ extern "C" {
++#if AURORA_RSX_GX
++// The RSX backend caches textures and arrays by content; cache maintenance marks CPU writes.
++void ps3_gx_mark_written(const void* address, u32 size);
++void DCInvalidateRange(void* addr, u32 nBytes) { ps3_gx_mark_written(addr, nBytes); }
++void DCFlushRange(void* addr, u32 nBytes) { ps3_gx_mark_written(addr, nBytes); }
++void DCStoreRange(void* addr, u32 nBytes) { ps3_gx_mark_written(addr, nBytes); }
++void DCFlushRangeNoSync(void* addr, u32 nBytes) { ps3_gx_mark_written(addr, nBytes); }
++void DCStoreRangeNoSync(void* addr, u32 nBytes) { ps3_gx_mark_written(addr, nBytes); }
++void DCZeroRange(void* addr, u32 nBytes) {
++  if (nBytes != 0) {
++    std::memset(addr, 0, nBytes);
++    ps3_gx_mark_written(addr, nBytes);
++  }
++}
++#else
+ void DCInvalidateRange(void*, u32) {}
+ void DCFlushRange(void*, u32) {}
+ void DCStoreRange(void*, u32) {}
+@@ -26,6 +41,7 @@ void DCZeroRange(void* addr, u32 nBytes) {
+     std::memset(addr, 0, nBytes);
+   }
+ }
++#endif
+ void DCTouchRange(void*, u32) {}
+ void ICInvalidateRange(void*, u32) {}
+ 
+diff --git a/lib/dolphin/os/OSTime.cpp b/lib/dolphin/os/OSTime.cpp
+index a68b96e..2cb1f34 100644
+--- a/lib/dolphin/os/OSTime.cpp
++++ b/lib/dolphin/os/OSTime.cpp
+@@ -20,7 +20,7 @@ std::once_flag s_gameEpochOnce;
+ OSTime s_gameEpochOffset;
+ 
+ LocalTime system_time_to_local_time(SystemTime time) {
+-#if defined(__cpp_lib_chrono) && __cpp_lib_chrono >= 201907L
++#if !defined(DUSK_PLATFORM_PS3) && defined(__cpp_lib_chrono) && __cpp_lib_chrono >= 201907L
+   return chrono::zoned_time(chrono::current_zone(), time).get_local_time();
+ #else
+   // Apple libc++ currently ships <chrono> with the C++20 timezone database API disabled
+@@ -49,7 +49,7 @@ LocalTime system_time_to_local_time(SystemTime time) {
+ }
+ 
+ SystemTime local_time_to_system_time(LocalTime time) {
+-#if defined(__cpp_lib_chrono) && __cpp_lib_chrono >= 201907L
++#if !defined(DUSK_PLATFORM_PS3) && defined(__cpp_lib_chrono) && __cpp_lib_chrono >= 201907L
+   return chrono::zoned_time(chrono::current_zone(), time).get_sys_time();
+ #else
+   // Apple libc++ currently ships <chrono> with the C++20 timezone database API disabled
+diff --git a/lib/dolphin/os/internal.hpp b/lib/dolphin/os/internal.hpp
+index b4311ea..c963aab 100644
+--- a/lib/dolphin/os/internal.hpp
++++ b/lib/dolphin/os/internal.hpp
+@@ -1,9 +1,15 @@
+ #pragma once
+ 
+-#include "../../internal.hpp"
+ #include <dolphin/types.h>
+ 
++#if defined(DUSK_PLATFORM_PS3)
++#include <dolphin/os.h>
++#define AURORA_ASSERT(condition, message) \
++  do { if (!(condition)) OSPanic(__FILE__, __LINE__, "%s", message); } while (false)
++#else
++#include "../../internal.hpp"
+ static aurora::Module Log("aurora::os");
++#endif
+ 
+ constexpr uintptr_t ARENA_START_OFFSET = 0x4000;
+ 
+diff --git a/lib/dolphin/pad/pad.cpp b/lib/dolphin/pad/pad.cpp
+index 4e135d2..5fc8d64 100644
+--- a/lib/dolphin/pad/pad.cpp
++++ b/lib/dolphin/pad/pad.cpp
+@@ -1,3 +1,4 @@
++#include "clamp.hpp"
+ #include "../../input.hpp"
+ #include "../../device.hpp"
+ #include "../../internal.hpp"
+@@ -258,38 +259,7 @@ struct PADKeyboardState {
+ 
+ std::array<PADKeyboardState, PAD_MAX_CONTROLLERS> g_keyboardBindings;
+ 
+-struct PADCLampRegion {
+-  uint8_t minTrigger;
+-  uint8_t maxTrigger;
+-  int8_t minStick;
+-  int8_t maxStick;
+-  int8_t xyStick;
+-  int8_t minSubstick;
+-  int8_t maxSubstick;
+-  int8_t xySubstick;
+-  int8_t radStick;
+-  int8_t radSubstick;
+-};
+-
+-constexpr PADCLampRegion ClampRegion{
+-    // Triggers
+-    30,
+-    180,
+-
+-    // Left stick
+-    15,
+-    72,
+-    40,
+-
+-    // Right stick
+-    15,
+-    59,
+-    31,
+ 
+-    // Stick radii
+-    56,
+-    44,
+-};
+ 
+ bool g_initialized;
+ bool g_keyboardBindingsLoaded = false;
+@@ -1022,129 +992,6 @@ void PADControlAllMotors(const u32* cmdArr) {
+   }
+ }
+ 
+-void ClampTrigger(u8* trigger, const u8 min, const u8 max) {
+-  if (*trigger <= min) {
+-    *trigger = 0;
+-  } else {
+-    if (*trigger > max) {
+-      *trigger = max;
+-    }
+-    *trigger -= min;
+-  }
+-}
+-
+-void ClampCircle(s8* px, s8* py, const s8 radius, const s8 min) {
+-  int x = *px; // NOLINT(*-str34-c)
+-  int y = *py; // NOLINT(*-str34-c)
+-
+-  if (-min < x && x < min) {
+-    x = 0;
+-  } else if (0 < x) {
+-    x -= min;
+-  } else {
+-    x += min;
+-  }
+-
+-  if (-min < y && y < min) {
+-    y = 0;
+-  } else if (0 < y) {
+-    y -= min;
+-  } else {
+-    y += min;
+-  }
+-
+-  if (const int squared = x * x + y * y; radius * radius < squared) {
+-    const auto length = static_cast<int32_t>(std::sqrt(squared));
+-    x = x * radius / length;
+-    y = y * radius / length;
+-  }
+-
+-  *px = static_cast<int8_t>(x);
+-  *py = static_cast<int8_t>(y);
+-}
+-
+-void ClampStick(s8* px, s8* py, const s8 max, const s8 xy, const s8 min) {
+-  int32_t x = *px; // NOLINT(*-str34-c)
+-  int32_t y = *py; // NOLINT(*-str34-c)
+-
+-  int32_t signX = 0;
+-  if (0 <= x) {
+-    signX = 1;
+-  } else {
+-    signX = -1;
+-    x = -x;
+-  }
+-
+-  int8_t signY = 0;
+-  if (0 <= y) {
+-    signY = 1;
+-  } else {
+-    signY = -1;
+-    y = -y;
+-  }
+-
+-  if (x <= min) {
+-    x = 0;
+-  } else {
+-    x -= min;
+-  }
+-  if (y <= min) {
+-    y = 0;
+-  } else {
+-    y -= min;
+-  }
+-
+-  if (x == 0 && y == 0) {
+-    *px = *py = 0;
+-    return;
+-  }
+-
+-  x = x * max / (INT8_MAX - min);
+-  y = y * max / (INT8_MAX - min);
+-
+-  if (xy * y <= xy * x) {
+-    if (const int32_t d = xy * x + (max - xy) * y; xy * max < d) {
+-      x = xy * max * x / d;
+-      y = xy * max * y / d;
+-    }
+-  } else {
+-    if (const int32_t d = xy * y + (max - xy) * x; xy * max < d) {
+-      x = xy * max * x / d;
+-      y = xy * max * y / d;
+-    }
+-  }
+-
+-  *px = static_cast<s8>(signX * x);
+-  *py = static_cast<s8>(signY * y);
+-}
+-
+-void PADClamp(PADStatus* status) {
+-  for (uint32_t i = 0; i < PAD_CHANMAX; ++i) {
+-    if (status[i].err != PAD_ERR_NONE) {
+-      continue;
+-    }
+-
+-    ClampStick(&status[i].stickX, &status[i].stickY, ClampRegion.maxStick, ClampRegion.xyStick, ClampRegion.minStick);
+-    ClampStick(&status[i].substickX, &status[i].substickY, ClampRegion.maxSubstick, ClampRegion.xySubstick,
+-               ClampRegion.minSubstick);
+-    ClampTrigger(&status[i].triggerLeft, ClampRegion.minTrigger, ClampRegion.maxTrigger);
+-    ClampTrigger(&status[i].triggerRight, ClampRegion.minTrigger, ClampRegion.maxTrigger);
+-  }
+-}
+-
+-void PADClampCircle(PADStatus* status) {
+-  for (uint32_t i = 0; i < PAD_CHANMAX; ++i) {
+-    if (status[i].err != PAD_ERR_NONE) {
+-      continue;
+-    }
+-
+-    ClampCircle(&status[i].stickX, &status[i].stickY, ClampRegion.radStick, ClampRegion.minStick);
+-    ClampCircle(&status[i].substickX, &status[i].substickY, ClampRegion.radSubstick, ClampRegion.minSubstick);
+-    ClampTrigger(&status[i].triggerLeft, ClampRegion.minTrigger, ClampRegion.maxTrigger);
+-    ClampTrigger(&status[i].triggerRight, ClampRegion.minTrigger, ClampRegion.maxTrigger);
+-  }
+-}
+-
+ void PADGetVidPid(const u32 port, u32* vid, u32* pid) {
+   *vid = 0;
+   *pid = 0;
+diff --git a/lib/gfx/texture.hpp b/lib/gfx/texture.hpp
+index 600a430..419fd85 100644
+--- a/lib/gfx/texture.hpp
++++ b/lib/gfx/texture.hpp
+@@ -3,6 +3,7 @@
+ 
+ #include <utility>
+ 
++#include "../gx/texture_object.hpp"
+ #include "types.hpp"
+ 
+ namespace aurora::gfx {
+@@ -32,7 +33,6 @@ TextureFormatInfo format_info(wgpu::TextureFormat format) noexcept;
+ uint64_t calc_texture_size(wgpu::TextureFormat format, uint32_t width, uint32_t height, uint32_t mips) noexcept;
+ bool is_block_aligned(wgpu::TextureFormat format, uint32_t width, uint32_t height) noexcept;
+ 
+-constexpr u32 InvalidTextureFormat = -1;
+ struct TextureRef {
+   wgpu::Texture texture;
+   wgpu::TextureView sampleTextureView;
+@@ -64,72 +64,6 @@ TextureHandle new_conv_texture(uint32_t width, uint32_t height, u32 gxFormat, co
+ void write_texture(TextureRef& ref, ArrayRef<uint8_t> data) noexcept;
+ }; // namespace aurora::gfx
+ 
+-struct GXTexObj_ {
+-  u32 mode0 = 0;
+-  u32 mode1 = 0;
+-  u32 image0 = UINT32_MAX;
+-  u32 image3 = 0;
+-  const void* userData = nullptr;
+-  const void* data = nullptr;
+-  u32 mWidth = 0;
+-  u32 mHeight = 0;
+-  u32 mFormat = aurora::gfx::InvalidTextureFormat;
+-  GXTlut tlut = GX_TLUT0;
+-  u32 texObjId = 0;
+-  u32 texDataVersion = 0;
+-  u8 flags = 0;
+-
+-  static constexpr u32 get_bits(u32 reg, u32 size, u32 shift) noexcept { return (reg >> shift) & ((1u << size) - 1); }
+-
+-  u32 width() const noexcept { return mWidth != 0 ? mWidth : image0 == UINT32_MAX ? 0 : get_bits(image0, 10, 0) + 1; }
+-  u32 height() const noexcept {
+-    return mHeight != 0 ? mHeight : image0 == UINT32_MAX ? 0 : get_bits(image0, 10, 10) + 1;
+-  }
+-  u32 raw_format() const noexcept { return get_bits(image0, 4, 20); }
+-  u32 format() const noexcept { return mFormat != aurora::gfx::InvalidTextureFormat ? mFormat : raw_format(); }
+-  GXTexWrapMode wrap_s() const noexcept { return static_cast<GXTexWrapMode>(get_bits(mode0, 2, 0)); }
+-  GXTexWrapMode wrap_t() const noexcept { return static_cast<GXTexWrapMode>(get_bits(mode0, 2, 2)); }
+-  GXTexFilter min_filter() const noexcept {
+-    constexpr GXTexFilter kHwToGxFilter[8] = {
+-        GX_NEAR, GX_NEAR_MIP_NEAR, GX_LIN_MIP_NEAR, GX_NEAR, GX_LINEAR, GX_NEAR_MIP_LIN, GX_LIN_MIP_LIN, GX_NEAR,
+-    };
+-    return kHwToGxFilter[get_bits(mode0, 3, 5)];
+-  }
+-  GXTexFilter mag_filter() const noexcept { return get_bits(mode0, 1, 4) != 0 ? GX_LINEAR : GX_NEAR; }
+-  GXBool has_mips() const noexcept { return (flags & 1u) != 0 ? GX_TRUE : GX_FALSE; }
+-  u32 mip_count() const noexcept { return has_mips() ? std::max<u32>(static_cast<u32>(max_lod()) + 1, 1u) : 1; }
+-  GXBool do_edge_lod() const noexcept { return get_bits(mode0, 1, 8) == 0 ? GX_TRUE : GX_FALSE; }
+-  float lod_bias() const noexcept { return static_cast<float>(static_cast<int8_t>(get_bits(mode0, 8, 9))) / 32.0f; }
+-  GXAnisotropy max_aniso() const noexcept { return static_cast<GXAnisotropy>(get_bits(mode0, 2, 19)); }
+-  GXBool bias_clamp() const noexcept { return get_bits(mode0, 1, 21) != 0 ? GX_TRUE : GX_FALSE; }
+-  float min_lod() const noexcept { return static_cast<float>(get_bits(mode1, 8, 0)) / 16.0f; }
+-  float max_lod() const noexcept { return static_cast<float>(get_bits(mode1, 8, 8)) / 16.0f; }
+-
+-  // Custom flag for texture caching
+-  bool no_cache() const noexcept { return (flags & 0x80) != 0; }
+-  void set_no_cache(bool value) noexcept { flags = value ? flags | 0x80 : flags & ~0x80; }
+-
+-  // Hacky workaround for an instances where incremental IDs are used for GXCopyTex, but the copy tex was invalidated
+-  // and the texture reference is still present.
+-  bool has_data() const noexcept { return reinterpret_cast<uintptr_t>(data) >= 0x10000; }
+-};
+-static_assert(sizeof(GXTexObj_) <= sizeof(GXTexObj), "GXTexObj too small!");
+-struct GXTlutObj_ {
+-  u32 tlut = 0;
+-  u32 loadTlut0 = 0;
+-  u16 numEntries = 0;
+-  const void* data = nullptr;
+-  GXTlutFmt format = GX_TL_IA8;
+-  u32 tlutObjId = 0;
+-  u32 tlutDataVersion = 0;
+-  u8 flags = 0;
+-
+-  // Custom flag for texture caching
+-  bool no_cache() const noexcept { return (flags & 0x80) != 0; }
+-  void set_no_cache(bool value) noexcept { flags = value ? flags | 0x80 : flags & ~0x80; }
+-};
+-static_assert(sizeof(GXTlutObj_) <= sizeof(GXTlutObj), "GXTlutObj too small!");
+-
+ namespace aurora::gfx {
+ struct TextureBind {
+   TextureHandle ref;
+diff --git a/lib/gx/fifo.cpp b/lib/gx/fifo.cpp
+index bcaba60..aad35cc 100644
+--- a/lib/gx/fifo.cpp
++++ b/lib/gx/fifo.cpp
+@@ -205,7 +205,7 @@ void patch_u32(uint32_t offset, uint32_t val) {
+                 "fifo::patch_u32: invalid patch offset {} (buffer size {})", offset, detail::sBufferSize);
+   AURORA_ASSERT(sStreamBase + offset >= sPublished.load(std::memory_order_relaxed),
+                 "fifo::patch_u32: offset {} is below the published watermark", offset);
+-  const auto out = bswap(val);
++  const auto out = detail::fifo_big_endian(val);
+   std::memcpy(detail::sBufferData + offset, &out, sizeof(out));
+ }
+ 
+diff --git a/lib/gx/fifo.hpp b/lib/gx/fifo.hpp
+index 0d6a5d8..52fa86d 100644
+--- a/lib/gx/fifo.hpp
++++ b/lib/gx/fifo.hpp
+@@ -1,7 +1,12 @@
+ #pragma once
+ 
++#if !defined(AURORA_PPU_GX)
+ #include "../internal.hpp"
++#endif
+ 
++#include <array>
++#include <bit>
++#include <cstdint>
+ #include <cstring>
+ 
+ namespace aurora::gx::fifo {
+@@ -14,6 +19,22 @@ extern bool sInDisplayList;
+ extern uint8_t* sDlBuffer;
+ extern uint32_t sDlSize;
+ extern uint32_t sDlWritePos;
++#if AURORA_RSX_GX
++extern bool sDlOverflow;
++#endif
++
++template <typename T>
++constexpr T fifo_big_endian(T value) noexcept {
++  if constexpr (std::endian::native == std::endian::little) {
++    const auto native = std::bit_cast<std::array<unsigned char, sizeof(T)>>(value);
++    std::array<unsigned char, sizeof(T)> big{};
++    for (size_t i = 0; i < sizeof(T); ++i) {
++      big[i] = native[sizeof(T) - 1 - i];
++    }
++    return std::bit_cast<T>(big);
++  }
++  return value;
++}
+ } // namespace detail
+ 
+ enum class ProcessingMode : uint8_t {
+@@ -37,9 +58,9 @@ void write_data_grow(const void* data, uint32_t length);
+ 
+ inline void write_data(const void* data, const uint32_t length) {
+   if (!detail::sInDisplayList)
+-    LIKELY {
++    [[likely]] {
+       if (length <= detail::sBufferCapacity - detail::sBufferSize)
+-        LIKELY {
++        [[likely]] {
+           std::memcpy(detail::sBufferData + detail::sBufferSize, data, length);
+           detail::sBufferSize += length;
+           return;
+@@ -50,13 +71,18 @@ inline void write_data(const void* data, const uint32_t length) {
+     std::memcpy(detail::sDlBuffer + detail::sDlWritePos, data, length);
+     detail::sDlWritePos += length;
+   }
++#if AURORA_RSX_GX
++  else {
++    detail::sDlOverflow = true;
++  }
++#endif
+ }
+ 
+ inline void write_u8(const uint8_t val) {
+   if (!detail::sInDisplayList)
+-    LIKELY {
++    [[likely]] {
+       if (detail::sBufferSize < detail::sBufferCapacity)
+-        LIKELY {
++        [[likely]] {
+           detail::sBufferData[detail::sBufferSize++] = val;
+           return;
+         }
+@@ -65,25 +91,30 @@ inline void write_u8(const uint8_t val) {
+   else if (detail::sDlWritePos < detail::sDlSize) {
+     detail::sDlBuffer[detail::sDlWritePos++] = val;
+   }
++#if AURORA_RSX_GX
++  else {
++    detail::sDlOverflow = true;
++  }
++#endif
+ }
+ 
+ inline void write_u16(const uint16_t val) {
+-  const auto out = bswap(val);
++  const auto out = detail::fifo_big_endian(val);
+   write_data(&out, sizeof(out));
+ }
+ 
+ inline void write_u32(const uint32_t val) {
+-  const auto out = bswap(val);
++  const auto out = detail::fifo_big_endian(val);
+   write_data(&out, sizeof(out));
+ }
+ 
+ inline void write_u64(const uint64_t val) {
+-  const auto out = bswap(val);
++  const auto out = detail::fifo_big_endian(val);
+   write_data(&out, sizeof(out));
+ }
+ 
+ inline void write_f32(const float val) {
+-  const auto out = bswap(val);
++  const auto out = detail::fifo_big_endian(val);
+   write_data(&out, sizeof(out));
+ }
+ 
+@@ -92,6 +123,11 @@ void patch_u32(uint32_t offset, uint32_t val);
+ 
+ // Marks a complete draw and publishes when the configured draw batch is full.
+ void finish_draw() noexcept;
++#if AURORA_RSX_GX
++std::uint32_t native_array_base(const void* data, std::uint32_t size, bool littleEndian);
++void patch_u16(uint32_t offset, uint16_t val);
++void native_draw_done();
++#endif
+ 
+ // Makes commands written so far available to the FIFO processor.
+ void publish() noexcept;
+diff --git a/lib/gx/gx.hpp b/lib/gx/gx.hpp
+index 9e85609..ee816ba 100644
+--- a/lib/gx/gx.hpp
++++ b/lib/gx/gx.hpp
+@@ -2,6 +2,7 @@
+ #include <dolphin/gx.h>
+ #include <aurora/math.hpp>
+ 
++#include "light.hpp"
+ #include "../internal.hpp"
+ #include "../gfx/types.hpp"
+ #include "../gfx/texture.hpp"
+@@ -21,29 +22,6 @@ constexpr u8 MaxLights = 8;
+ using LightMask = std::bitset<MaxLights>;
+ } // namespace GX
+ 
+-struct GXLightObj_ {
+-  GXColor color;
+-  float a0 = 1.f;
+-  float a1 = 0.f;
+-  float a2 = 0.f;
+-  float k0 = 1.f;
+-  float k1 = 0.f;
+-  float k2 = 0.f;
+-  float px = 0.f;
+-  float py = 0.f;
+-  float pz = 0.f;
+-  float nx = 0.f;
+-  float ny = 0.f;
+-  float nz = 0.f;
+-};
+-static_assert(sizeof(GXLightObj_) <= sizeof(GXLightObj), "GXLightObj too small!");
+-
+-#if GX_IS_WII
+-constexpr float GX_LARGE_NUMBER = -1.0e+18f;
+-#else
+-constexpr float GX_LARGE_NUMBER = -1048576.0f;
+-#endif
+-
+ namespace aurora::gx {
+ constexpr bool EnableNormalVisualization = false;
+ constexpr bool EnableDebugPrints = false;
+diff --git a/lib/gx/texture.cpp b/lib/gx/texture.cpp
+index a56709a..bb7cfaf 100644
+--- a/lib/gx/texture.cpp
++++ b/lib/gx/texture.cpp
+@@ -332,9 +332,7 @@ TextureKeys hash_texture_source(const GXTexObj_& obj, const GXTlutObj_* tlut, bo
+       break;
+     case GX_TF_C14X2:
+       for (size_t i = 0; i + sizeof(uint16_t) <= baseBytes; i += sizeof(uint16_t)) {
+-        uint16_t value = 0;
+-        std::memcpy(&value, textureData + i, sizeof(value));
+-        const uint32_t index = bswap(value) & 0x3fff;
++        const uint32_t index = read_bits<uint16_t>(textureData + i) & 0x3fff;
+         minTlutIndex = std::min(minTlutIndex, index);
+         maxTlutIndex = std::max(maxTlutIndex, index);
+       }
+diff --git a/lib/dolphin/gx/render_modes.inc b/lib/dolphin/gx/render_modes.inc
+new file mode 100755
+index 0000000..2e34767
+--- /dev/null
++++ b/lib/dolphin/gx/render_modes.inc
+@@ -0,0 +1,60 @@
++GXRenderModeObj GXNtsc480IntDf = {
++    VI_TVMODE_NTSC_INT,
++    640,
++    480,
++    480,
++    40,
++    0,
++    640,
++    480,
++    VI_XFBMODE_DF,
++    0,
++    0,
++    {6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6},
++    {8, 8, 10, 12, 10, 8, 8},
++};
++GXRenderModeObj GXNtsc480Int = {
++    VI_TVMODE_NTSC_INT,
++    640,
++    480,
++    480,
++    40,
++    0,
++    640,
++    480,
++    VI_XFBMODE_DF,
++    0,
++    0,
++    {6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6},
++    {0, 0, 21, 22, 21, 0, 0},
++};
++GXRenderModeObj GXPal528IntDf = {
++    VI_TVMODE_PAL_INT,
++    704,
++    528,
++    480,
++    40,
++    0,
++    640,
++    480,
++    VI_XFBMODE_DF,
++    0,
++    0,
++    {6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6},
++    {8, 8, 10, 12, 10, 8, 8},
++};
++GXRenderModeObj GXMpal480IntDf = {
++    VI_TVMODE_PAL_INT,
++    640,
++    480,
++    480,
++    40,
++    0,
++    640,
++    480,
++    VI_XFBMODE_DF,
++    0,
++    0,
++    {6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6},
++    {8, 8, 10, 12, 10, 8, 8},
++};
+diff --git a/lib/dolphin/pad/clamp.cpp b/lib/dolphin/pad/clamp.cpp
+new file mode 100755
+index 0000000..d133cb4
+--- /dev/null
++++ b/lib/dolphin/pad/clamp.cpp
+@@ -0,0 +1,129 @@
++#include <dolphin/pad.h>
++
++#include "clamp.hpp"
++
++#include <cmath>
++
++static void ClampTrigger(u8* trigger, const u8 min, const u8 max) {
++  if (*trigger <= min) {
++    *trigger = 0;
++  } else {
++    if (*trigger > max) {
++      *trigger = max;
++    }
++    *trigger -= min;
++  }
++}
++
++static void ClampCircle(s8* px, s8* py, const s8 radius, const s8 min) {
++  int x = *px; // NOLINT(*-str34-c)
++  int y = *py; // NOLINT(*-str34-c)
++
++  if (-min < x && x < min) {
++    x = 0;
++  } else if (0 < x) {
++    x -= min;
++  } else {
++    x += min;
++  }
++
++  if (-min < y && y < min) {
++    y = 0;
++  } else if (0 < y) {
++    y -= min;
++  } else {
++    y += min;
++  }
++
++  if (const int squared = x * x + y * y; radius * radius < squared) {
++    const auto length = static_cast<int32_t>(std::sqrt(squared));
++    x = x * radius / length;
++    y = y * radius / length;
++  }
++
++  *px = static_cast<int8_t>(x);
++  *py = static_cast<int8_t>(y);
++}
++
++static void ClampStick(s8* px, s8* py, const s8 max, const s8 xy, const s8 min) {
++  int32_t x = *px; // NOLINT(*-str34-c)
++  int32_t y = *py; // NOLINT(*-str34-c)
++
++  int32_t signX = 0;
++  if (0 <= x) {
++    signX = 1;
++  } else {
++    signX = -1;
++    x = -x;
++  }
++
++  int8_t signY = 0;
++  if (0 <= y) {
++    signY = 1;
++  } else {
++    signY = -1;
++    y = -y;
++  }
++
++  if (x <= min) {
++    x = 0;
++  } else {
++    x -= min;
++  }
++  if (y <= min) {
++    y = 0;
++  } else {
++    y -= min;
++  }
++
++  if (x == 0 && y == 0) {
++    *px = *py = 0;
++    return;
++  }
++
++  x = x * max / (INT8_MAX - min);
++  y = y * max / (INT8_MAX - min);
++
++  if (xy * y <= xy * x) {
++    if (const int32_t d = xy * x + (max - xy) * y; xy * max < d) {
++      x = xy * max * x / d;
++      y = xy * max * y / d;
++    }
++  } else {
++    if (const int32_t d = xy * y + (max - xy) * x; xy * max < d) {
++      x = xy * max * x / d;
++      y = xy * max * y / d;
++    }
++  }
++
++  *px = static_cast<s8>(signX * x);
++  *py = static_cast<s8>(signY * y);
++}
++
++void PADClamp(PADStatus* status) {
++  for (uint32_t i = 0; i < PAD_CHANMAX; ++i) {
++    if (status[i].err != PAD_ERR_NONE) {
++      continue;
++    }
++
++    ClampStick(&status[i].stickX, &status[i].stickY, ClampRegion.maxStick, ClampRegion.xyStick, ClampRegion.minStick);
++    ClampStick(&status[i].substickX, &status[i].substickY, ClampRegion.maxSubstick, ClampRegion.xySubstick,
++               ClampRegion.minSubstick);
++    ClampTrigger(&status[i].triggerLeft, ClampRegion.minTrigger, ClampRegion.maxTrigger);
++    ClampTrigger(&status[i].triggerRight, ClampRegion.minTrigger, ClampRegion.maxTrigger);
++  }
++}
++
++void PADClampCircle(PADStatus* status) {
++  for (uint32_t i = 0; i < PAD_CHANMAX; ++i) {
++    if (status[i].err != PAD_ERR_NONE) {
++      continue;
++    }
++
++    ClampCircle(&status[i].stickX, &status[i].stickY, ClampRegion.radStick, ClampRegion.minStick);
++    ClampCircle(&status[i].substickX, &status[i].substickY, ClampRegion.radSubstick, ClampRegion.minSubstick);
++    ClampTrigger(&status[i].triggerLeft, ClampRegion.minTrigger, ClampRegion.maxTrigger);
++    ClampTrigger(&status[i].triggerRight, ClampRegion.minTrigger, ClampRegion.maxTrigger);
++  }
++}
++
+diff --git a/lib/dolphin/pad/clamp.hpp b/lib/dolphin/pad/clamp.hpp
+new file mode 100755
+index 0000000..461bcf7
+--- /dev/null
++++ b/lib/dolphin/pad/clamp.hpp
+@@ -0,0 +1,36 @@
++#pragma once
++
++#include <cstdint>
++
++struct PADCLampRegion {
++  uint8_t minTrigger;
++  uint8_t maxTrigger;
++  int8_t minStick;
++  int8_t maxStick;
++  int8_t xyStick;
++  int8_t minSubstick;
++  int8_t maxSubstick;
++  int8_t xySubstick;
++  int8_t radStick;
++  int8_t radSubstick;
++};
++
++inline constexpr PADCLampRegion ClampRegion{
++    // Triggers
++    30,
++    180,
++
++    // Left stick
++    15,
++    72,
++    40,
++
++    // Right stick
++    15,
++    59,
++    31,
++
++    // Stick radii
++    56,
++    44,
++};
+diff --git a/lib/gx/light.hpp b/lib/gx/light.hpp
+new file mode 100755
+index 0000000..ca131f2
+--- /dev/null
++++ b/lib/gx/light.hpp
+@@ -0,0 +1,26 @@
++#pragma once
++
++#include <dolphin/gx.h>
++
++struct GXLightObj_ {
++  GXColor color;
++  float a0 = 1.f;
++  float a1 = 0.f;
++  float a2 = 0.f;
++  float k0 = 1.f;
++  float k1 = 0.f;
++  float k2 = 0.f;
++  float px = 0.f;
++  float py = 0.f;
++  float pz = 0.f;
++  float nx = 0.f;
++  float ny = 0.f;
++  float nz = 0.f;
++};
++static_assert(sizeof(GXLightObj_) <= sizeof(GXLightObj), "GXLightObj too small!");
++
++#if GX_IS_WII
++constexpr float GX_LARGE_NUMBER = -1.0e+18f;
++#else
++constexpr float GX_LARGE_NUMBER = -1048576.0f;
++#endif
+diff --git a/lib/gx/texture_object.hpp b/lib/gx/texture_object.hpp
+new file mode 100755
+index 0000000..ea5b368
+--- /dev/null
++++ b/lib/gx/texture_object.hpp
+@@ -0,0 +1,75 @@
++#pragma once
++
++#include <algorithm>
++#include <cstdint>
++#include <dolphin/gx.h>
++
++namespace aurora::gfx {
++constexpr u32 InvalidTextureFormat = -1;
++}
++
++struct GXTexObj_ {
++  u32 mode0 = 0;
++  u32 mode1 = 0;
++  u32 image0 = UINT32_MAX;
++  u32 image3 = 0;
++  const void* userData = nullptr;
++  const void* data = nullptr;
++  u32 mWidth = 0;
++  u32 mHeight = 0;
++  u32 mFormat = aurora::gfx::InvalidTextureFormat;
++  GXTlut tlut = GX_TLUT0;
++  u32 texObjId = 0;
++  u32 texDataVersion = 0;
++  u8 flags = 0;
++
++  static constexpr u32 get_bits(u32 reg, u32 size, u32 shift) noexcept { return (reg >> shift) & ((1u << size) - 1); }
++
++  u32 width() const noexcept { return mWidth != 0 ? mWidth : image0 == UINT32_MAX ? 0 : get_bits(image0, 10, 0) + 1; }
++  u32 height() const noexcept {
++    return mHeight != 0 ? mHeight : image0 == UINT32_MAX ? 0 : get_bits(image0, 10, 10) + 1;
++  }
++  u32 raw_format() const noexcept { return get_bits(image0, 4, 20); }
++  u32 format() const noexcept { return mFormat != aurora::gfx::InvalidTextureFormat ? mFormat : raw_format(); }
++  GXTexWrapMode wrap_s() const noexcept { return static_cast<GXTexWrapMode>(get_bits(mode0, 2, 0)); }
++  GXTexWrapMode wrap_t() const noexcept { return static_cast<GXTexWrapMode>(get_bits(mode0, 2, 2)); }
++  GXTexFilter min_filter() const noexcept {
++    constexpr GXTexFilter kHwToGxFilter[8] = {
++        GX_NEAR, GX_NEAR_MIP_NEAR, GX_LIN_MIP_NEAR, GX_NEAR, GX_LINEAR, GX_NEAR_MIP_LIN, GX_LIN_MIP_LIN, GX_NEAR,
++    };
++    return kHwToGxFilter[get_bits(mode0, 3, 5)];
++  }
++  GXTexFilter mag_filter() const noexcept { return get_bits(mode0, 1, 4) != 0 ? GX_LINEAR : GX_NEAR; }
++  GXBool has_mips() const noexcept { return (flags & 1u) != 0 ? GX_TRUE : GX_FALSE; }
++  u32 mip_count() const noexcept { return has_mips() ? std::max<u32>(static_cast<u32>(max_lod()) + 1, 1u) : 1; }
++  GXBool do_edge_lod() const noexcept { return get_bits(mode0, 1, 8) == 0 ? GX_TRUE : GX_FALSE; }
++  float lod_bias() const noexcept { return static_cast<float>(static_cast<int8_t>(get_bits(mode0, 8, 9))) / 32.0f; }
++  GXAnisotropy max_aniso() const noexcept { return static_cast<GXAnisotropy>(get_bits(mode0, 2, 19)); }
++  GXBool bias_clamp() const noexcept { return get_bits(mode0, 1, 21) != 0 ? GX_TRUE : GX_FALSE; }
++  float min_lod() const noexcept { return static_cast<float>(get_bits(mode1, 8, 0)) / 16.0f; }
++  float max_lod() const noexcept { return static_cast<float>(get_bits(mode1, 8, 8)) / 16.0f; }
++
++  // Custom flag for texture caching
++  bool no_cache() const noexcept { return (flags & 0x80) != 0; }
++  void set_no_cache(bool value) noexcept { flags = value ? flags | 0x80 : flags & ~0x80; }
++
++  // Hacky workaround for an instances where incremental IDs are used for GXCopyTex, but the copy tex was invalidated
++  // and the texture reference is still present.
++  bool has_data() const noexcept { return reinterpret_cast<uintptr_t>(data) >= 0x10000; }
++};
++static_assert(sizeof(GXTexObj_) <= sizeof(GXTexObj), "GXTexObj too small!");
++struct GXTlutObj_ {
++  u32 tlut = 0;
++  u32 loadTlut0 = 0;
++  u16 numEntries = 0;
++  const void* data = nullptr;
++  GXTlutFmt format = GX_TL_IA8;
++  u32 tlutObjId = 0;
++  u32 tlutDataVersion = 0;
++  u8 flags = 0;
++
++  // Custom flag for texture caching
++  bool no_cache() const noexcept { return (flags & 0x80) != 0; }
++  void set_no_cache(bool value) noexcept { flags = value ? flags | 0x80 : flags & ~0x80; }
++};
++static_assert(sizeof(GXTlutObj_) <= sizeof(GXTlutObj), "GXTlutObj too small!");

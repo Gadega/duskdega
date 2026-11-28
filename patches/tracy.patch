@@ -1,0 +1,51 @@
+diff --git a/public/tracy/Tracy.hpp b/public/tracy/Tracy.hpp
+index b8f12b6..14b2888 100644
+--- a/public/tracy/Tracy.hpp
++++ b/public/tracy/Tracy.hpp
+@@ -34,10 +34,46 @@
+ #define ZoneTransient(x,y)
+ #define ZoneTransientN(x,y,z)
+ 
++#if defined(__cplusplus) && defined(DUSK_PLATFORM_PS3) && DUSK_PLATFORM_PS3
++// Dusklight PS3: the Tracy zones time the main thread for the perf heartbeat (ps3/game_profile.cpp). Each site
++// registers itself once; a zone counts its own time, not the zones and processes inside it.
++struct Ps3ZoneSite {
++    const char* name;
++    unsigned long long ticks;
++    unsigned calls;
++    Ps3ZoneSite* next;
++    bool linked;
++    bool paint; // a painter stage (GX_DEBUG_GROUP): the debug menu can skip it
++    bool skip;
++};
++extern "C" int ps3_zone_enter(Ps3ZoneSite* site);
++extern "C" void ps3_zone_leave(void);
++struct Ps3ZoneScope {
++    int on;
++    explicit Ps3ZoneScope(Ps3ZoneSite* site) : on(ps3_zone_enter(site)) {}
++    ~Ps3ZoneScope() {
++        if (on) {
++            ps3_zone_leave();
++        }
++    }
++    Ps3ZoneScope(const Ps3ZoneScope&) = delete;
++    Ps3ZoneScope& operator=(const Ps3ZoneScope&) = delete;
++};
++#define PS3_ZONE_CAT2(a, b) a##b
++#define PS3_ZONE_CAT(a, b) PS3_ZONE_CAT2(a, b)
++#define PS3_ZONE_NAMED(label)                                                                     \
++    static Ps3ZoneSite PS3_ZONE_CAT(ps3ZoneSite_, __LINE__){label, 0, 0, nullptr, false};          \
++    Ps3ZoneScope PS3_ZONE_CAT(ps3ZoneScope_, __LINE__)(&PS3_ZONE_CAT(ps3ZoneSite_, __LINE__))
++#define ZoneScoped PS3_ZONE_NAMED(__func__)
++#define ZoneScopedN(x) PS3_ZONE_NAMED(x)
++#define ZoneScopedC(x) PS3_ZONE_NAMED(__func__)
++#define ZoneScopedNC(x,y) PS3_ZONE_NAMED(x)
++#else
+ #define ZoneScoped
+ #define ZoneScopedN(x)
+ #define ZoneScopedC(x)
+ #define ZoneScopedNC(x,y)
++#endif
+ 
+ #define ZoneText(x,y)
+ #define ZoneTextV(x,y,z)

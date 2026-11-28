@@ -1,0 +1,8 @@
+void main(float3 position : POSITION, float4 color : COLOR,
+          uniform float4x4 modelView, uniform float4x4 projection,
+          out float4 clipPosition : POSITION, out float4 vertexColor : COLOR)
+{
+    clipPosition = mul(projection, mul(modelView, float4(position, 1.0)));
+    clipPosition.z += clipPosition.w;
+    vertexColor = color;
+}

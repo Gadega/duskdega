@@ -1,0 +1,1650 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 79ad791..b7b795a 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1,5 +1,23 @@
+ cmake_minimum_required(VERSION 3.25)
+ 
++if(DUSKLIGHT_PS3_ENGINE_ONLY)
++    include(files.cmake)
++    foreach(jsystem_lib IN LISTS JSYSTEM_LIBRARIES)
++        target_link_libraries(${jsystem_lib} PRIVATE dusklight_ps3_compile_options)
++    endforeach()
++    add_library(dusklight_ps3_game STATIC
++        ${DOLZEL_FILES}
++        ${Z2AUDIOLIB_FILES}
++        ${SSYSTEM_FILES}
++        ${REL_FILES}
++        ${DOLPHIN_FILES})
++    target_link_libraries(dusklight_ps3_game PRIVATE dusklight_ps3_compile_options)
++    target_precompile_headers(dusklight_ps3_game PRIVATE
++        "$<$<COMPILE_LANGUAGE:CXX>:${CMAKE_CURRENT_SOURCE_DIR}/include/dusk_pch.hpp>")
++    set(JSYSTEM_LIBRARIES ${JSYSTEM_LIBRARIES} PARENT_SCOPE)
++    return()
++endif()
++
+ if (NOT CMAKE_BUILD_TYPE)
+     set(CMAKE_BUILD_TYPE "RelWithDebInfo" CACHE STRING
+             "Build type options: Debug Release RelWithDebInfo MinSizeRel" FORCE)
+diff --git a/files.cmake b/files.cmake
+index 18b44da..7450da7 100644
+--- a/files.cmake
++++ b/files.cmake
+@@ -1563,6 +1563,7 @@ set(DUSK_FILES
+         src/dusk/settings.cpp
+         src/dusk/speedrun.cpp
+         src/dusk/stubs.cpp
++        src/dusk/OSMessage.cpp
+         src/dusk/texture_replacements.cpp
+         src/dusk/texture_replacements.hpp
+         src/dusk/touch_camera.cpp
+diff --git a/include/d/d_event_lib.h b/include/d/d_event_lib.h
+index b0ee88a..75979d2 100644
+--- a/include/d/d_event_lib.h
++++ b/include/d/d_event_lib.h
+@@ -46,7 +46,7 @@ public:
+ 
+     /* 0x4 */ fopAc_ac_c* mActor;
+     /* 0x8 */ action_class<dEvLib_callback_c>* mAction;
+-    /* 0xC */ u16 _C;
++    /* 0xC */ u16 mEventParam;
+ };
+ 
+ #endif /* D_EVENT_D_EVENT_LIB_H */
+diff --git a/include/global.h b/include/global.h
+index c559435..ba81587 100644
+--- a/include/global.h
++++ b/include/global.h
+@@ -269,6 +269,7 @@ using std::isnan;
+ #define DUSK_CONSTEXPR IF_DUSK(constexpr)
+ 
+ #if TARGET_PC && defined(DUSK_BUILDING_GAME)
++#include <dolphin/types.h>
+ #include "dusk/mods/item.hpp"
+ #define DUSK_ITEM_CHECK(name, item_no, giver)                                                      \
+     (item_no) = ::dusk::mods::item_check_commit(name, (item_no), giver).itemNo
+diff --git a/include/helpers/endian.h b/include/helpers/endian.h
+index b9727ce..5a24585 100644
+--- a/include/helpers/endian.h
++++ b/include/helpers/endian.h
+@@ -6,7 +6,9 @@
+ #include "dolphin/mtx.h"
+ 
+ // Platform detection - Little Endian targets
+-#if defined(_WIN32) || defined(__x86_64__) || defined(__i386__) || defined(__aarch64__) || defined(_M_X64) || defined(_M_IX86)
++#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__)
++    #define TARGET_LITTLE_ENDIAN (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
++#elif defined(_WIN32) || defined(__x86_64__) || defined(__i386__) || defined(__aarch64__) || defined(_M_X64) || defined(_M_IX86)
+     #define TARGET_LITTLE_ENDIAN 1
+ #else
+     #define TARGET_LITTLE_ENDIAN 0
+@@ -26,6 +28,7 @@
+ #else
+     #define BSWAP16(x) (x)
+     #define BSWAP32(x) (x)
++    #define BSWAP64(x) (x)
+ #endif
+ 
+ // clang-format off
+@@ -61,37 +64,37 @@ constexpr u64 be64_manual(u64 val)
+ // _manual is behind std::is_constant_evaluated() checks,
+ // to avoid pessimizing debug perf too much.
+ constexpr u16 be16(u16 val) {
+-    if (std::is_constant_evaluated()) {
++    if (TARGET_LITTLE_ENDIAN && std::is_constant_evaluated()) {
+         return be16_manual(val);
+     }
+     return BSWAP16(val);
+ }
+ constexpr s16 be16s(s16 val) {
+-    if (std::is_constant_evaluated()) {
++    if (TARGET_LITTLE_ENDIAN && std::is_constant_evaluated()) {
+         return (s16)be16_manual((u16)val);
+     }
+     return (s16)BSWAP16((u16)val);
+ }
+ constexpr u32 be32(u32 val) {
+-    if (std::is_constant_evaluated()) {
++    if (TARGET_LITTLE_ENDIAN && std::is_constant_evaluated()) {
+         return be32_manual(val);
+     }
+     return BSWAP32(val);
+ }
+ constexpr s32 be32s(s32 val) {
+-    if (std::is_constant_evaluated()) {
++    if (TARGET_LITTLE_ENDIAN && std::is_constant_evaluated()) {
+         return (s32)be32_manual((u32)val);
+     }
+     return (s32)BSWAP32((u32)val);
+ }
+ constexpr u64 be64(u64 val) {
+-    if (std::is_constant_evaluated()) {
++    if (TARGET_LITTLE_ENDIAN && std::is_constant_evaluated()) {
+         return be64_manual(val);
+     }
+     return BSWAP64(val);
+ }
+ constexpr s64 be64s(s64 val) {
+-    if (std::is_constant_evaluated()) {
++    if (TARGET_LITTLE_ENDIAN && std::is_constant_evaluated()) {
+         return (s64)be64_manual((u64)val);
+     }
+     return (s64)BSWAP64((u64)val);
+diff --git a/include/helpers/gx_helper.h b/include/helpers/gx_helper.h
+index 32cf340..385c5a8 100644
+--- a/include/helpers/gx_helper.h
++++ b/include/helpers/gx_helper.h
+@@ -20,6 +20,17 @@
+         name(__VA_ARGS__);        \
+         GXPopDebugGroup();        \
+     } while (0)
++#elif DUSK_PLATFORM_PS3 && defined(PS3_ZONE_NAMED)
++// PS3: each painter stage is a profiler zone (Tracy.hpp's PS3 zones, ps3/game_profile.cpp).
++// A stage the debug menu skips is not called at all (its GPU cost leaves the frame: the A/B for where RSX time goes).
++#define GX_DEBUG_GROUP(name, ...)                                                        \
++    do {                                                                                 \
++        static Ps3ZoneSite ps3PaintSite_{#name, 0, 0, nullptr, false, true, false};      \
++        Ps3ZoneScope ps3PaintScope_(&ps3PaintSite_);                                     \
++        if (!ps3PaintSite_.skip) {                                                       \
++            name(__VA_ARGS__);                                                           \
++        }                                                                                \
++    } while (0)
+ #else
+ #define GX_DEBUG_GROUP(name, ...) name(__VA_ARGS__)
+ #endif
+diff --git a/include/m_Do/m_Do_mtx.h b/include/m_Do/m_Do_mtx.h
+index fdf5b66..a1854e8 100644
+--- a/include/m_Do/m_Do_mtx.h
++++ b/include/m_Do/m_Do_mtx.h
+@@ -268,7 +268,7 @@ public:
+      * @param b The output Vec
+      */
+     static void multVec(const Vec* a, Vec* b) { PSMTXMultVec(now, a, b); }
+-#if TARGET_LITTLE_ENDIAN
++#if TARGET_PC
+     static void multVec(const BE(Vec)* a, Vec* b) {
+         Vec aCopy = *a;
+         multVec(&aCopy, b);
+diff --git a/libs/JSystem/include/JSystem/JKernel/JKRAramStream.h b/libs/JSystem/include/JSystem/JKernel/JKRAramStream.h
+index 9ea3fb4..3bd4ab6 100644
+--- a/libs/JSystem/include/JSystem/JKernel/JKRAramStream.h
++++ b/libs/JSystem/include/JSystem/JKernel/JKRAramStream.h
+@@ -52,6 +52,9 @@ private:
+ 
+ public:
+     static JKRAramStream* create(s32);
++#if DUSK_PLATFORM_PS3
++    static void stopWorker();
++#endif
+ 
+     static s32 readFromAram(void);
+     static s32 writeToAram(JKRAramStreamCommand*);
+diff --git a/libs/JSystem/src/J3DGraphBase/J3DShape.cpp b/libs/JSystem/src/J3DGraphBase/J3DShape.cpp
+index 07ed23e..7aa9571 100644
+--- a/libs/JSystem/src/J3DGraphBase/J3DShape.cpp
++++ b/libs/JSystem/src/J3DGraphBase/J3DShape.cpp
+@@ -260,9 +260,10 @@ void J3DShape::makeVtxArrayCmd() {
+     for (u32 i = 0; i < 12; i++) {
+         GXAttr attr = GXAttr(i + GX_VA_POS);
+         if (array[i] != nullptr)
+-            GDSetArraySized(attr, array[i], mVertexData->getVtxArrByteSize(attr), mVertexData->getVtxArrStride(attr), true);
++            GDSetArraySized(attr, array[i], mVertexData->getVtxArrByteSize(attr), mVertexData->getVtxArrStride(attr),
++                            TARGET_LITTLE_ENDIAN);
+         else
+-            GDSetArraySized(attr, nullptr, 0, mVertexData->getVtxArrStride(attr), true);
++            GDSetArraySized(attr, nullptr, 0, mVertexData->getVtxArrStride(attr), TARGET_LITTLE_ENDIAN);
+     }
+ #else
+     for (u32 i = 0; i < 12; i++) {
+diff --git a/libs/JSystem/src/J3DGraphBase/J3DShapeDraw.cpp b/libs/JSystem/src/J3DGraphBase/J3DShapeDraw.cpp
+index e9abdc8..2684e6c 100644
+--- a/libs/JSystem/src/J3DGraphBase/J3DShapeDraw.cpp
++++ b/libs/JSystem/src/J3DGraphBase/J3DShapeDraw.cpp
+@@ -163,11 +163,18 @@ J3DShapeDraw::J3DShapeDraw(const u8* displayList, u32 displayListSize) {
+ #if TARGET_PC
+ J3DShapeDraw::J3DShapeDraw(
+     const u8* displayList, u32 displayListSize, const GXVtxDescList* vtxDesc) {
++#if DUSK_PLATFORM_PS3
++    // The RSX GX interpreter consumes native display lists; the optimizer emits Aurora-only
++    // indexed draws, so the original list is kept.
++    (void)vtxDesc;
++    set_display_list_copy(mDisplayList, mDisplayListSize, displayList, displayListSize);
++#else
+     if (const auto optimized = aurora::gx::dl::optimize(displayList, displayListSize, vtxDesc)) {
+         set_display_list_copy(mDisplayList, mDisplayListSize, optimized->data(), optimized->size());
+     } else {
+         set_display_list_copy(mDisplayList, mDisplayListSize, displayList, displayListSize);
+     }
++#endif
+ }
+ #endif
+ 
+diff --git a/libs/JSystem/src/JFramework/JFWDisplay.cpp b/libs/JSystem/src/JFramework/JFWDisplay.cpp
+index 9396592..da14d88 100644
+--- a/libs/JSystem/src/JFramework/JFWDisplay.cpp
++++ b/libs/JSystem/src/JFramework/JFWDisplay.cpp
+@@ -27,6 +27,13 @@
+ #include <tracy/Tracy.hpp>
+ 
+ #include <chrono>
++
++#if DUSK_PLATFORM_PS3
++// Frame profiler (ps3/reference_gx.c). Phase numbers match PS3_PERF_* in ps3/reference_gx.h.
++extern "C" unsigned long long ps3_perf_now(void);
++extern "C" void ps3_perf_add(int phase, unsigned long long start);
++extern "C" void ps3_perf_frame(unsigned long long start);
++#endif
+ #endif
+ 
+ void JFWDisplay::ctor_subroutine(bool enableAlpha) {
+@@ -374,13 +381,24 @@ constexpr auto FRAME_PERIOD = std::chrono::duration_cast<std::chrono::nanosecond
+ constexpr auto RETRACE_PERIOD = FRAME_PERIOD / 2;
+ 
+ static void waitPrecise(Limiter& limiter, Limiter::duration_t targetNs) {
++#if DUSK_PLATFORM_PS3
++    const auto paceStart = ps3_perf_now();
++    const auto sleepTime = limiter.Sleep(targetNs);
++    ps3_perf_add(1 /* PS3_PERF_PACE */, paceStart);
++#else
+     const auto sleepTime = limiter.Sleep(targetNs);
++#endif
+     dusk::frameUsagePct =
+         100.0f * (1.0f - static_cast<float>(sleepTime) / static_cast<float>(targetNs));
+ }
+ #endif
+ 
+ static void waitForTick(u32 p1, u16 p2) {
++#if DUSK_PLATFORM_PS3
++    // The PS3 main loop paces frames on the vblank (ps3_vi_pace); a second limiter here on another clock
++    // made a frame a little over 33 ms wait for one more vblank (15 fps instead of 20-30).
++    return;
++#endif
+ #if TARGET_PC
+     static Limiter limiter;
+ 
+diff --git a/libs/JSystem/src/JKernel/JKRAram.cpp b/libs/JSystem/src/JKernel/JKRAram.cpp
+index 9882976..e6c1460 100644
+--- a/libs/JSystem/src/JKernel/JKRAram.cpp
++++ b/libs/JSystem/src/JKernel/JKRAram.cpp
+@@ -44,6 +44,14 @@ JKRAram* JKRAram::create(u32 aram_audio_buffer_size, u32 aram_audio_graph_size,
+ 
+ #if TARGET_PC
+ void JKRAram::destroy() {
++#if DUSK_PLATFORM_PS3
++    JKRAramStream::stopWorker();
++    if (sAramObject) {
++        OSSendMessage(&sMessageQueue, nullptr, OS_MESSAGE_BLOCK);
++        OSJoinThread(sAramObject->getThreadRecord(), nullptr);
++        sAramObject = nullptr;
++    }
++#endif
+     JKRDecomp::destroy();
+ }
+ #endif
+@@ -59,6 +67,9 @@ DUSK_GAME_DATA OSMessageQueue JKRAram::sMessageQueue = {0};
+ 
+ JKRAram::JKRAram(u32 audio_buffer_size, u32 audio_graph_size, s32 priority)
+     : JKRThread(stack_size, 0x10, priority) {
++#if DUSK_PLATFORM_PS3
++    OSInitMessageQueue(&sMessageQueue, sMessageBuffer, 4);
++#endif
+     u32 aramBase = ARInit(mStackArray, ARRAY_SIZEU(mStackArray));
+     ARQInit();
+ 
+@@ -97,7 +108,9 @@ JKRAram::~JKRAram() {
+ }
+ 
+ void* JKRAram::run(void) {
++#if !DUSK_PLATFORM_PS3
+     OSInitMessageQueue(&sMessageQueue, sMessageBuffer, 4);
++#endif
+     do {
+         OSMessage msg;
+ #ifdef TARGET_PC
+@@ -108,6 +121,11 @@ void* JKRAram::run(void) {
+         OSReceiveMessage(&sMessageQueue, &msg, OS_MESSAGE_BLOCK);
+ #endif
+         JKRAramCommand* message = (JKRAramCommand*)msg;
++#if DUSK_PLATFORM_PS3
++        if (!message) {
++            break;
++        }
++#endif
+         int result = message->field_0x00;
+         JKRAMCommand* command = (JKRAMCommand*)message->command;
+         JKR_DELETE(message);
+diff --git a/libs/JSystem/src/JKernel/JKRAramStream.cpp b/libs/JSystem/src/JKernel/JKRAramStream.cpp
+index 548a044..0d0d905 100644
+--- a/libs/JSystem/src/JKernel/JKRAramStream.cpp
++++ b/libs/JSystem/src/JKernel/JKRAramStream.cpp
+@@ -33,13 +33,28 @@ DUSK_GAME_DATA void* JKRAramStream::sMessageBuffer[4] = {
+ DUSK_GAME_DATA OSMessageQueue JKRAramStream::sMessageQueue = {0};
+ 
+ JKRAramStream::JKRAramStream(s32 priority) : JKRThread(stack_size, 0x10, priority) {
++#if DUSK_PLATFORM_PS3
++    OSInitMessageQueue(&sMessageQueue, sMessageBuffer, ARRAY_SIZEU(sMessageBuffer));
++#endif
+     resume();
+ }
+ 
++#if DUSK_PLATFORM_PS3
++void JKRAramStream::stopWorker() {
++    if (sAramStreamObject) {
++        OSSendMessage(&sMessageQueue, nullptr, OS_MESSAGE_BLOCK);
++        OSJoinThread(sAramStreamObject->getThreadRecord(), nullptr);
++        sAramStreamObject = nullptr;
++    }
++}
++#endif
++
+ JKRAramStream::~JKRAramStream() {}
+ 
+ void* JKRAramStream::run() {
++#if !DUSK_PLATFORM_PS3
+     OSInitMessageQueue(&sMessageQueue, sMessageBuffer, ARRAY_SIZEU(sMessageBuffer));
++#endif
+ 
+     for (;;) {
+         OSMessage message;
+@@ -51,6 +66,11 @@ void* JKRAramStream::run() {
+         OSReceiveMessage(&sMessageQueue, &message, OS_MESSAGE_BLOCK);
+ #endif
+         JKRAramStreamCommand* command = (JKRAramStreamCommand*)message;
++#if DUSK_PLATFORM_PS3
++        if (!command) {
++            break;
++        }
++#endif
+ 
+         switch (command->mType) {
+         case JKRAramStreamCommand::READ:
+diff --git a/libs/JSystem/src/JKernel/JKRDecomp.cpp b/libs/JSystem/src/JKernel/JKRDecomp.cpp
+index 2f8b9a6..dc9a9f5 100644
+--- a/libs/JSystem/src/JKernel/JKRDecomp.cpp
++++ b/libs/JSystem/src/JKernel/JKRDecomp.cpp
+@@ -23,8 +23,15 @@ JKRDecomp* JKRDecomp::create(s32 priority) {
+ #if TARGET_PC
+ void JKRDecomp::destroy() {
+     if (sDecompObject) {
++#if DUSK_PLATFORM_PS3
++        OSSendMessage(&sMessageQueue, nullptr, OS_MESSAGE_BLOCK);
++#else
+         OSSendMessage(&sMessageQueue, nullptr, OS_MESSAGE_NOBLOCK);
++#endif
+         OSJoinThread(sDecompObject->getThreadRecord(), nullptr);
++#if DUSK_PLATFORM_PS3
++        sDecompObject = nullptr;
++#endif
+     }
+ }
+ #endif
+@@ -34,13 +41,18 @@ DUSK_GAME_DATA OSMessage JKRDecomp::sMessageBuffer[8] = {0};
+ DUSK_GAME_DATA OSMessageQueue JKRDecomp::sMessageQueue = {0};
+ 
+ JKRDecomp::JKRDecomp(s32 priority) : JKRThread(stack_size, 0x10, priority) {
++#if DUSK_PLATFORM_PS3
++    OSInitMessageQueue(&sMessageQueue, sMessageBuffer, 8);
++#endif
+     resume();
+ }
+ 
+ JKRDecomp::~JKRDecomp() {}
+ 
+ void* JKRDecomp::run() {
++#if !DUSK_PLATFORM_PS3
+     OSInitMessageQueue(&sMessageQueue, sMessageBuffer, 8);
++#endif
+     for (;;) {
+         OSMessage message;
+         OSReceiveMessage(&sMessageQueue, &message, OS_MESSAGE_BLOCK);
+diff --git a/libs/JSystem/src/JKernel/JKRHeap.cpp b/libs/JSystem/src/JKernel/JKRHeap.cpp
+index 3c329e0..20f837c 100644
+--- a/libs/JSystem/src/JKernel/JKRHeap.cpp
++++ b/libs/JSystem/src/JKernel/JKRHeap.cpp
+@@ -207,6 +207,10 @@ void JKRHeap::destroy() {
+     do_destroy();
+ }
+ 
++bool JKRHeap::dump_sort() {
++    return true;
++}
++
+ static void dummy1(JKRHeap* heap) {
+     JUT_ASSERT(0, heap != 0);
+ }
+diff --git a/libs/JSystem/src/JUtility/JUTException.cpp b/libs/JSystem/src/JUtility/JUTException.cpp
+index 9e00bce..addd5c9 100644
+--- a/libs/JSystem/src/JUtility/JUTException.cpp
++++ b/libs/JSystem/src/JUtility/JUTException.cpp
+@@ -177,7 +177,10 @@ void JUTException::errorHandler(OSError error, OSContext* context, u32 param_3,
+ 
+ void JUTException::panic_f_va(char const* file, int line, char const* format, va_list args) {
+     char buffer[256];
+-    vsnprintf(buffer, sizeof(buffer) - 1, format, args);
++    vsnprintf(buffer, sizeof(buffer), format, args);
++#if DUSK_PLATFORM_PS3
++    OSPanic(file, line, "%s", buffer);
++#else
+     if (!sErrorManager) {
+         OSPanic((char*)file, line, buffer);
+     }
+@@ -202,6 +205,7 @@ void JUTException::panic_f_va(char const* file, int line, char const* format, va
+ 
+     OSSendMessage(&sMessageQueue, &exCallbackObject, 1);
+     OSSuspendThread(OSGetCurrentThread());
++#endif
+ }
+ 
+ void JUTException::panic_f(char const* file, int line, char const* format, ...) {
+diff --git a/libs/JSystem/src/JUtility/JUTResFont.cpp b/libs/JSystem/src/JUtility/JUTResFont.cpp
+index 3f31961..b621965 100644
+--- a/libs/JSystem/src/JUtility/JUTResFont.cpp
++++ b/libs/JSystem/src/JUtility/JUTResFont.cpp
+@@ -122,7 +122,13 @@ bool JUTResFont::protected_initiate(const ResFONT* pFont, JKRHeap* pHeap) {
+     }
+     setBlock();
+ 
++#if DUSK_PLATFORM_PS3
++    // GX textures are at most 1024 texels tall, so the joined glyph sheet cannot be sampled
++    // by the hardware path; glyph pages are loaded individually instead.
++    mJoinedTextureHeight = 0;
++#else
+     IF_DUSK(initJoinedTexture());
++#endif
+ 
+     return true;
+ }
+@@ -491,7 +497,7 @@ void JUTResFont::loadImage(int code, GXTexMapID id FONT_DRAW_CTX){
+         mWidth = cellCol * cellW;
+         mHeight = cellRow * cellH;
+ 
+-#if TARGET_PC
++#if TARGET_PC && !DUSK_PLATFORM_PS3
+         mHeight += texH * pageIdx;
+ 
+         if (!context || !context->isTextureLoaded) {
+diff --git a/sdk/include/mods/api.h b/sdk/include/mods/api.h
+index 3015130..6e19d12 100644
+--- a/sdk/include/mods/api.h
++++ b/sdk/include/mods/api.h
+@@ -214,7 +214,7 @@ typedef struct MOD_META_ALIGN ModMetaHookFn {
+     void* resolved; /* runtime only */
+ } ModMetaHookFn;
+ 
+-static_assert(sizeof(ModMetaHookFn) == 24);
++static_assert(sizeof(ModMetaHookFn) == 8 + 2 * sizeof(void*));
+ 
+ /*
+  * Hook on a member function: `pmf` holds the compiler's pointer-to-member representation
+@@ -251,7 +251,7 @@ typedef struct MOD_META_ALIGN ModMetaHookMemExt {
+     void* resolved; /* runtime only */
+ } ModMetaHookMemExt;
+ 
+-static_assert(sizeof(ModMetaHookMemExt) == 24);
++static_assert(sizeof(ModMetaHookMemExt) == 8 + 2 * sizeof(void*));
+ 
+ /*
+  * Hook on a function by symbol name, for targets that cannot be named in C++ (file-local statics,
+diff --git a/src/d/actor/d_a_kytag03.cpp b/src/d/actor/d_a_kytag03.cpp
+index 1437b1c..e4b1aa2 100644
+--- a/src/d/actor/d_a_kytag03.cpp
++++ b/src/d/actor/d_a_kytag03.cpp
+@@ -28,7 +28,7 @@ static void dEnvSe_getNearPathPos(cXyz* param_0, cXyz* param_1, dPath* i_path) {
+     cM3dGLin sp14;
+ 
+     for (i = 0; i < i_path->m_num; i++) {
+-#if TARGET_LITTLE_ENDIAN
++#if TARGET_PC
+         Vec copy = point_p->m_position;
+         sp8 = cM3d_LenSq(param_1, &copy);
+ #else
+diff --git a/src/d/actor/d_a_npc_cd2.cpp b/src/d/actor/d_a_npc_cd2.cpp
+index c42f5f9..73beb75 100644
+--- a/src/d/actor/d_a_npc_cd2.cpp
++++ b/src/d/actor/d_a_npc_cd2.cpp
+@@ -1025,7 +1025,7 @@ void PathTrace_c::setAvoidPoint() {
+     JUT_ASSERT(1604, mObstacle != NULL);
+     cXyz& selfPos = fopAcM_GetPosition(mMyself);
+     s16 obstacleAngle = cLib_targetAngleY(&selfPos, &fopAcM_GetPosition(mObstacle));
+-#if TARGET_LITTLE_ENDIAN
++#if TARGET_PC
+     Vec copy = dPath_GetPnt(mPath, field_0x20)->m_position;
+     s16 diff = (s16)obstacleAngle - cLib_targetAngleY(&selfPos, &copy);
+ #else
+diff --git a/src/d/actor/d_a_npc_tk.cpp b/src/d/actor/d_a_npc_tk.cpp
+index 046386e..7160f8f 100644
+--- a/src/d/actor/d_a_npc_tk.cpp
++++ b/src/d/actor/d_a_npc_tk.cpp
+@@ -2368,7 +2368,7 @@ void daNPC_TK_c::executeWolfPerch() {
+         pathPnt2 = dPath_GetPnt(mWolfPathData, mPathStep2)->m_position;
+         cLib_addCalcPos2(&field_0x6fc, pathPnt2, 0.1f, 3.0f);
+ 
+-#if TARGET_LITTLE_ENDIAN
++#if TARGET_PC
+         Vec copy = dPath_GetPnt(mWolfPathData, mPathStep2 - 1)->m_position;
+         s16 angleY = cLib_targetAngleY(&current.pos,
+                                        &copy);
+diff --git a/src/d/actor/d_a_tag_guard.cpp b/src/d/actor/d_a_tag_guard.cpp
+index 0a6d0dd..dc62758 100644
+--- a/src/d/actor/d_a_tag_guard.cpp
++++ b/src/d/actor/d_a_tag_guard.cpp
+@@ -54,9 +54,9 @@ void daTagGuard_c::create_init() {
+     current.pos.z = pnt1->m_position.z;
+ #endif
+ 
+-#if TARGET_LITTLE_ENDIAN
++#if TARGET_PC
+     Vec copy1 = pnt1->m_position;
+-    Vec copy2 = pnt1->m_position;
++    Vec copy2 = pnt2->m_position;
+     current.angle.y = cLib_targetAngleY(&copy1, &copy2);
+ #else
+     current.angle.y = cLib_targetAngleY(&pnt1->m_position, &pnt2->m_position);
+diff --git a/src/d/actor/d_grass.inc b/src/d/actor/d_grass.inc
+index fd91108..d3db068 100644
+--- a/src/d/actor/d_grass.inc
++++ b/src/d/actor/d_grass.inc
+@@ -24,7 +24,7 @@ static bool LoadGrassAsset(T (&dst)[N], std::initializer_list<dusk::OffsetVersio
+ 
+ #define DEFINE_GRASS_ASSET(name, type, count, ...)                                                 \
+     static type* name##_get() {                                                                    \
+-        static type buf[count];                                                                    \
++        alignas(32) static type buf[count];                                                        \
+         static bool _ = (LoadGrassAsset(buf, __VA_ARGS__), true);                                  \
+         return buf;                                                                                \
+     }
+diff --git a/src/d/d_camera.cpp b/src/d/d_camera.cpp
+index b33a232..e9cb44b 100644
+--- a/src/d/d_camera.cpp
++++ b/src/d/d_camera.cpp
+@@ -7592,6 +7592,7 @@ bool dCamera_c::executeDebugFlyCam() {
+         if (mDoCPd_c::getHoldX(PAD_1)) rollInput += 1.f;
+     }
+ 
++#if !DUSK_PLATFORM_PS3
+     {
+         ImGuiIO& io = ImGui::GetIO();
+         if (!io.WantCaptureKeyboard) {
+@@ -7617,6 +7618,7 @@ bool dCamera_c::executeDebugFlyCam() {
+         }
+         sFlyCamLastMousePos = mouseValid ? io.MousePos : ImVec2{-1.0f, -1.0f};
+     }
++#endif
+ 
+     if (dusk::getSettings().game.enableMirrorMode) {
+         stickX *= -1.0f;
+diff --git a/src/d/d_drawlist.cpp b/src/d/d_drawlist.cpp
+index d50c050..f82a8e2 100644
+--- a/src/d/d_drawlist.cpp
++++ b/src/d/d_drawlist.cpp
+@@ -1581,7 +1581,7 @@ void dDlst_shadowControl_c::imageDraw(Mtx param_0) {
+     int tex = 0;
+     u16 r27;
+     u16 r26;
+-#ifdef TARGET_PC
++#if TARGET_PC && !DUSK_PLATFORM_PS3
+     bool needsRestore = false;
+ #endif
+     for (; shadowReal; shadowReal = shadowReal->getZsortNext()) {
+@@ -1589,7 +1589,7 @@ void dDlst_shadowControl_c::imageDraw(Mtx param_0) {
+             if (chan == 0) {
+                 r27 = GXGetTexObjWidth(&mShadowTexObj[tex]);
+                 r26 = r27 * 2;
+-#ifdef TARGET_PC
++#if TARGET_PC && !DUSK_PLATFORM_PS3
+                 GXCreateFrameBuffer(r26, r26);
+                 needsRestore = true;
+ #else
+@@ -1621,7 +1621,7 @@ void dDlst_shadowControl_c::imageDraw(Mtx param_0) {
+         GXPixModeSync();
+         GXSetAlphaUpdate(GX_DISABLE);
+     }
+-#ifdef TARGET_PC
++#if TARGET_PC && !DUSK_PLATFORM_PS3
+     if (needsRestore) {
+         GXRestoreFrameBuffer();
+     }
+diff --git a/src/d/d_envse.cpp b/src/d/d_envse.cpp
+index 6392048..c47837a 100644
+--- a/src/d/d_envse.cpp
++++ b/src/d/d_envse.cpp
+@@ -93,7 +93,7 @@ int dEnvSe_c::execute_common(dStage_SoundInfo_c* i_soundInf, s8* param_1, u8 par
+         if (memcmp(data_p->field_0x0, "sndtag", 6) == 0) {
+             if (!(*param_1 & 1)) {
+                 if (data_p->field_0x17 != 0) {
+-#if TARGET_LITTLE_ENDIAN
++#if TARGET_PC
+                     Vec copy = data_p->field_0x8;
+                     mDoAud_mEnvse_initStaticEnvSe(data_p->field_0x17, data_p->field_0x14,
+                                                   data_p->field_0x19, data_p->field_0x1a,
+diff --git a/src/d/d_event_lib.cpp b/src/d/d_event_lib.cpp
+index a078569..0eb51c6 100644
+--- a/src/d/d_event_lib.cpp
++++ b/src/d/d_event_lib.cpp
+@@ -32,7 +32,7 @@ bool dEvLib_callback_c::setEvent(int mapToolId, int eventIdx, int param_2) {
+             eventIdx = dComIfGp_getEventManager().getEventIdx(mActor, static_cast<u16>(mapToolId));
+         }
+         mActor->eventInfo.setEventId(eventIdx);
+-        _C = param_2;
++        mEventParam = param_2;
+         return setAction(&l_startAction);
+     }
+ }
+@@ -74,10 +74,10 @@ bool dEvLib_callback_c::executeStart() {
+     if (!mActor->eventInfo.checkCommandDemoAccrpt()) {
+         if (mActor->eventInfo.getMapToolId() != 0xFF) {
+             fopAcM_orderMapToolEvent(mActor, mActor->eventInfo.getMapToolId(),
+-                                     mActor->eventInfo.getEventId(), 0xFFFF, _C, 0);
++                                     mActor->eventInfo.getEventId(), 0xFFFF, mEventParam, 0);
+         } else {
+             fopAcM_orderOtherEventId(mActor, mActor->eventInfo.getEventId(),
+-                                     mActor->eventInfo.getMapToolId(), 0xFFFF, 0, _C);
++                                     mActor->eventInfo.getMapToolId(), 0xFFFF, 0, mEventParam);
+         }
+         mActor->eventInfo.onCondition(2);
+         return TRUE;
+diff --git a/src/d/d_map_path.cpp b/src/d/d_map_path.cpp
+index 41d5108..d6bdad9 100644
+--- a/src/d/d_map_path.cpp
++++ b/src/d/d_map_path.cpp
+@@ -387,7 +387,7 @@ void dRenderingMap_c::makeResTIMG(ResTIMG* p_image, u16 width, u16 height, u8* p
+                                   u8* p_palette, u16 param_5) const {
+     p_image->format = GX_TF_C8;
+     p_image->alphaEnabled = 2;
+-#ifdef TARGET_PC
++#if TARGET_PC && !DUSK_PLATFORM_PS3
+     const auto [rw, rh] = map_render_size_for(width, height);
+     p_image->width = rw;
+     p_image->height = rh;
+@@ -472,7 +472,7 @@ void dRenderingFDAmap_c::drawBack() const {
+ }
+ 
+ void dRenderingFDAmap_c::preRenderingMap() {
+-#ifdef TARGET_PC
++#if TARGET_PC && !DUSK_PLATFORM_PS3
+     const auto [rw, rh] = map_render_size_for(mTexWidth, mTexHeight);
+     GXCreateFrameBuffer(rw, rh);
+     // Set logical viewport dimensions
+@@ -517,7 +517,7 @@ void dRenderingFDAmap_c::preRenderingMap() {
+ 
+ void dRenderingFDAmap_c::postRenderingMap() {
+     GXSetCopyFilter(GX_FALSE, NULL, GX_FALSE, NULL);
+-#ifdef TARGET_PC
++#if TARGET_PC && !DUSK_PLATFORM_PS3
+     const auto [rw, rh] = map_render_size_for(mTexWidth, mTexHeight);
+     GXSetTexCopySrc(0, 0, rw, rh);
+     GXSetTexCopyDst(rw, rh, GX_CTF_R8, GX_FALSE);
+diff --git a/src/d/d_menu_fmap_map.cpp b/src/d/d_menu_fmap_map.cpp
+index c1e96bc..df3009c 100644
+--- a/src/d/d_menu_fmap_map.cpp
++++ b/src/d/d_menu_fmap_map.cpp
+@@ -718,7 +718,7 @@ const GXColor* dMenu_FmapMap_c::getColor(int param_0) {
+ void dMenu_FmapMap_c::setTexture(u16 i_width, u16 i_height, u16 param_2, u16 param_3) {
+     mMapImage_p = NULL;
+     mResTIMG = NULL;
+-#ifdef TARGET_PC
++#if TARGET_PC && !DUSK_PLATFORM_PS3
+     int size = 0x20; // No need to allocate memory for texture
+ #else
+     int size = GXGetTexBufferSize(i_width, i_height, GX_TF_C8, 0, 0);
+diff --git a/src/d/d_msg_flow.cpp b/src/d/d_msg_flow.cpp
+index 222e323..4a60908 100644
+--- a/src/d/d_msg_flow.cpp
++++ b/src/d/d_msg_flow.cpp
+@@ -2358,7 +2358,7 @@ int dMsgFlow_c::event020(mesg_flow_node_event* i_flowNode_p, fopAc_ac_c* i_speak
+ 
+     for (int i = 0; i < room->getPlayerNum(); i++, actor_data++) {
+         if ((u8)actor_data->base.angle.z == prm0) {
+-#if TARGET_LITTLE_ENDIAN
++#if TARGET_PC
+             cXyz copy = actor_data->base.position;
+             player->setPlayerPosAndAngle(&copy, player->current.angle.y, 0);
+ #else
+diff --git a/src/dusk/OSContext.cpp b/src/dusk/OSContext.cpp
+index d2bb180..90e2f25 100644
+--- a/src/dusk/OSContext.cpp
++++ b/src/dusk/OSContext.cpp
+@@ -5,6 +5,7 @@
+ 
+ #include <dolphin/dolphin.h>
+ #include <dolphin/os.h>
++#include <cstdlib>
+ #include <cstring>
+ 
+ #ifdef __cplusplus
+diff --git a/src/dusk/OSThread.cpp b/src/dusk/OSThread.cpp
+index ac86a0e..b0c79c8 100644
+--- a/src/dusk/OSThread.cpp
++++ b/src/dusk/OSThread.cpp
+@@ -16,8 +16,10 @@
+ #include <cstdlib>
+ #include <memory>
+ 
+-#include "JSystem/JKernel/JKRHeap.h"
++#include "global.h"
++#if TRACY_ENABLE
+ #include "common/TracySystem.hpp"
++#endif
+ #include "dusk/main.h"
+ #include "dusk/os.h"
+ 
+@@ -102,7 +104,7 @@ static thread_local OSThread* tls_currentThread = nullptr;
+ 
+ static OSThread  sDefaultThread;
+ static u8        sDefaultStack[64 * 1024];
+-static u8        sDefaultStackEnd = OS_THREAD_STACK_MAGIC;
++static u8        sDefaultStackEnd = static_cast<u8>(OS_THREAD_STACK_MAGIC);
+ 
+ // Global interrupt mutex (coarse-grained lock replacing interrupt disable)
+ // Lazy-initialized to avoid DLL static init crashes
+@@ -170,7 +172,7 @@ void __OSThreadInit(void) {
+     // Stack pointers (JKRThread reads these)
+     sDefaultThread.stackBase = sDefaultStack + sizeof(sDefaultStack);
+     sDefaultThread.stackEnd  = &sDefaultStackEnd;
+-    sDefaultStackEnd = OS_THREAD_STACK_MAGIC;
++    sDefaultStackEnd = static_cast<u8>(OS_THREAD_STACK_MAGIC);
+ 
+     OSClearContext(&sDefaultThread.context);
+ 
+@@ -239,7 +241,7 @@ int OSCreateThread(OSThread* thread, void* (*func)(void*), void* param,
+     // Stack (stack points to TOP on GameCube)
+     thread->stackBase = (u8*)stack;
+     thread->stackEnd  = (u8*)((uintptr_t)stack - stackSize);
+-    *thread->stackEnd = OS_THREAD_STACK_MAGIC;
++    *thread->stackEnd = static_cast<u8>(OS_THREAD_STACK_MAGIC);
+ 
+     OSClearContext(&thread->context);
+ 
+diff --git a/src/dusk/config.cpp b/src/dusk/config.cpp
+index 9afdf58..eeb9bfb 100644
+--- a/src/dusk/config.cpp
++++ b/src/dusk/config.cpp
+@@ -5,6 +5,7 @@
+ #include "dusk/logging.h"
+ #include "dusk/main.h"
+ #include "dusk/settings.h"
++#include <dolphin/pad.h>
+ 
+ #include <absl/container/flat_hash_map.h>
+ #include <borealis/io.hpp>
+diff --git a/src/dusk/game_clock.cpp b/src/dusk/game_clock.cpp
+index cbaa49e..042362d 100644
+--- a/src/dusk/game_clock.cpp
++++ b/src/dusk/game_clock.cpp
+@@ -1,10 +1,15 @@
+ #include "dusk/game_clock.h"
++#include "dusk/settings.h"
+ 
+ #include <aurora/time.hpp>
+ 
+ #include <algorithm>
+ #include <chrono>
+ 
++#if DUSK_PLATFORM_PS3
++extern "C" int ps3_frame_mode(void);
++#endif
++
+ namespace dusk::game_clock {
+ 
+ using native_clock = aurora::time::native_clock;
+@@ -85,8 +90,13 @@ const FrameTiming& advance() {
+     };
+ 
+     const float timeScale = aurora::time::scale();
++#if DUSK_PLATFORM_PS3
++    // 60 fps and uncapped interpolate between 30 Hz game ticks (debug menu, ps3/debug_menu.cpp).
++    const bool interpolating = ps3_frame_mode() != 0;
++#else
+     const bool interpolating =
+         getSettings().game.enableFrameInterpolation.getValue() != FrameInterpMode::Off;
++#endif
+     const bool separatePresentation = interpolating || timeScale != 1.0f;
+     out.interpolating = interpolating;
+     out.separatePresentation = separatePresentation;
+diff --git a/src/dusk/globals.cpp b/src/dusk/globals.cpp
+index 3464947..80c82f0 100644
+--- a/src/dusk/globals.cpp
++++ b/src/dusk/globals.cpp
+@@ -26,7 +26,9 @@ dKankyo_HIO_c g_kankyoHIO;
+ 
+ dDebugPad_c dDebugPad;
+ 
++#if !DUSK_PLATFORM_PS3
+ u32 __OSFpscrEnableBits;
++#endif
+ 
+ // DSP
+ #include <dolphin/dsp.h>
+diff --git a/src/dusk/interp/vertex.cpp b/src/dusk/interp/vertex.cpp
+index 790f508..95c5878 100644
+--- a/src/dusk/interp/vertex.cpp
++++ b/src/dusk/interp/vertex.cpp
+@@ -1,3 +1,4 @@
++#include "JSystem/JUtility/JUTAssert.h"
+ #include "vertex.h"
+ 
+ #include "frame_interpolation.h"
+diff --git a/src/dusk/mods/svc/flow.cpp b/src/dusk/mods/svc/flow.cpp
+index c53636d..382d57b 100644
+--- a/src/dusk/mods/svc/flow.cpp
++++ b/src/dusk/mods/svc/flow.cpp
+@@ -1043,6 +1043,7 @@ void release_message_processor(const JMessage::TProcessor* processor) {
+ 
+ }  // namespace dusk::flow
+ 
++#if !DUSK_PLATFORM_PS3
+ namespace dusk::mods::svc {
+ namespace {
+ 
+@@ -1442,3 +1443,4 @@ constinit const ServiceModule g_messageModule{
+ };
+ 
+ }  // namespace dusk::mods::svc
++#endif  // !DUSK_PLATFORM_PS3
+diff --git a/src/dusk/settings.h b/src/dusk/settings.h
+index 980bc2b..d4abc43 100644
+--- a/src/dusk/settings.h
++++ b/src/dusk/settings.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include <array>
++#include <dolphin/os/OSRtc.h>
+ 
+ #include "dusk/config_var.hpp"
+ #include "dusk/ui/controls.hpp"
+diff --git a/src/dusk/stubs.cpp b/src/dusk/stubs.cpp
+index fb6ef4c..b5e9c50 100644
+--- a/src/dusk/stubs.cpp
++++ b/src/dusk/stubs.cpp
+@@ -49,131 +49,6 @@ u32 OSGetSoundMode() {
+     return 2;
+ }
+ 
+-// ==========================================================================
+-// Message Queue (thread-safe implementation)
+-// ==========================================================================
+-
+-// Side-table for native synchronization per OSMessageQueue
+-struct PCMessageQueueData {
+-    std::mutex mtx;
+-    std::condition_variable cvSend;     // Notified when space becomes available
+-    std::condition_variable cvReceive;  // Notified when a message arrives
+-};
+-
+-// Lazy-initialized to avoid DLL static init crashes
+-static std::mutex& GetMsgQueueMapMutex() {
+-    static std::mutex mtx;
+-    return mtx;
+-}
+-static std::unordered_map<OSMessageQueue*, std::unique_ptr<PCMessageQueueData>>& GetMsgQueueMap() {
+-    static std::unordered_map<OSMessageQueue*, std::unique_ptr<PCMessageQueueData>> map;
+-    return map;
+-}
+-
+-static PCMessageQueueData& GetMsgQueueData(OSMessageQueue* mq) {
+-    std::lock_guard<std::mutex> lock(GetMsgQueueMapMutex());
+-    auto& map = GetMsgQueueMap();
+-    auto it = map.find(mq);
+-    if (it == map.end()) {
+-        auto result = map.emplace(mq, std::make_unique<PCMessageQueueData>());
+-        return *result.first->second;
+-    }
+-    return *it->second;
+-}
+-
+-static void ClearMsgQueueMap() {
+-    std::lock_guard<std::mutex> lock(GetMsgQueueMapMutex());
+-    auto& map = GetMsgQueueMap();
+-    for (auto & [_, value] : map) {
+-        value->cvReceive.notify_all();
+-        value->cvSend.notify_all();
+-    }
+-    map.clear();
+-}
+-
+-void OSInitMessageQueue(OSMessageQueue* mq, OSMessage* msgArray, s32 msgCount) {
+-    if (!mq) return;
+-    mq->queueSend.head = mq->queueSend.tail = nullptr;
+-    mq->queueReceive.head = mq->queueReceive.tail = nullptr;
+-    mq->msgArray   = msgArray;
+-    mq->msgCount   = msgCount;
+-    mq->firstIndex = 0;
+-    mq->usedCount  = 0;
+-    GetMsgQueueData(mq);  // Ensure side-table entry exists
+-}
+-
+-int OSSendMessage(OSMessageQueue* mq, void* msg, s32 flags) {
+-    if (!mq) return 0;
+-
+-    PCMessageQueueData& data = GetMsgQueueData(mq);
+-    std::unique_lock<std::mutex> lock(data.mtx);
+-
+-    if (mq->usedCount >= mq->msgCount) {
+-        if (flags == OS_MESSAGE_NOBLOCK) return 0;
+-        // BLOCK: wait until space is available
+-        data.cvSend.wait(lock, [mq] { return mq->usedCount < mq->msgCount || dusk::IsShuttingDown; });
+-    }
+-    if (dusk::IsShuttingDown) {
+-        return 0;
+-    }
+-
+-    s32 idx = (mq->firstIndex + mq->usedCount) % mq->msgCount;
+-    ((OSMessage*)mq->msgArray)[idx] = msg;
+-    mq->usedCount++;
+-
+-    data.cvReceive.notify_one();
+-    return 1;
+-}
+-
+-BOOL OSReceiveMessage(OSMessageQueue* mq, OSMessage* msg, s32 flags) {
+-    if (!mq) return 0;
+-
+-    PCMessageQueueData& data = GetMsgQueueData(mq);
+-    std::unique_lock<std::mutex> lock(data.mtx);
+-
+-    if (mq->usedCount == 0) {
+-        if (flags == OS_MESSAGE_NOBLOCK) return 0;
+-        // BLOCK: wait until a message arrives
+-        data.cvReceive.wait(lock, [mq] { return mq->usedCount > 0 || dusk::IsShuttingDown; });
+-    }
+-    if (dusk::IsShuttingDown) {
+-        return 0;
+-    }
+-
+-    if (msg) {
+-        *(OSMessage*)msg = ((OSMessage*)mq->msgArray)[mq->firstIndex];
+-    }
+-    mq->firstIndex = (mq->firstIndex + 1) % mq->msgCount;
+-    mq->usedCount--;
+-
+-    data.cvSend.notify_one();
+-    return 1;
+-}
+-
+-int OSJamMessage(OSMessageQueue* mq, void* msg, s32 flags) {
+-    if (!mq) return 0;
+-
+-    PCMessageQueueData& data = GetMsgQueueData(mq);
+-    std::unique_lock<std::mutex> lock(data.mtx);
+-
+-    if (mq->usedCount >= mq->msgCount) {
+-        if (flags == OS_MESSAGE_NOBLOCK) return 0;
+-        // BLOCK: wait until space is available
+-        data.cvSend.wait(lock, [mq] { return mq->usedCount < mq->msgCount || dusk::IsShuttingDown; });
+-    }
+-    if (dusk::IsShuttingDown) {
+-        return 0;
+-    }
+-
+-    // Jam inserts at the front of the queue
+-    mq->firstIndex = (mq->firstIndex - 1 + mq->msgCount) % mq->msgCount;
+-    ((OSMessage*)mq->msgArray)[mq->firstIndex] = msg;
+-    mq->usedCount++;
+-
+-    data.cvReceive.notify_one();
+-    return 1;
+-}
+-
+ // ==========================================================================
+ // Remaining OS Stubs
+ // ==========================================================================
+@@ -194,6 +69,7 @@ BOOL OSInitFont(OSFontHeader* fontData) { return FALSE; }
+ BOOL OSLink(OSModuleInfo* newModule, void* bss) { return TRUE; }
+ 
+ void ClearCondMap();
++void ClearMsgQueueMap();
+ void OSResetSystem(int reset, u32 resetCode, BOOL forceMenu) {
+     OSReport("[PC] OSResetSystem called (reset=%d, code=%u)\n", reset, resetCode);
+     dusk::IsShuttingDown = true;
+@@ -279,6 +155,7 @@ BOOL EXIUnlock(int chan) {
+ // OS-related functions consolidated under "# pragma mark OS" further up
+ 
+ #pragma mark VI
++#if !DUSK_PLATFORM_PS3
+ 
+ // VI retrace emulation: on GameCube, the VI chip fires a hardware interrupt at
+ // every VSync (~60Hz). This triggers pre/post retrace callbacks, which in turn
+@@ -343,6 +220,7 @@ VIRetraceCallback VISetPreRetraceCallback(VIRetraceCallback cb) {
+ }
+ 
+ }  // extern "C"
++#endif  // !DUSK_PLATFORM_PS3
+ 
+ #pragma mark Z2Audio
+ class Z2AudioCS {
+@@ -962,6 +840,7 @@ u32 GXGetFifoSize(const GXFifoObj* fifo) {
+     STUB_LOG();
+     return 0;
+ }
++#if !DUSK_PLATFORM_PS3
+ u16 GXGetNumXfbLines(u16 efbHeight, f32 yScale) {
+     STUB_LOG();
+     return 0;
+@@ -979,6 +858,8 @@ void GXInitTexCacheRegion(GXTexRegion* region, GXBool is_32b_mipmap, u32 tmem_ev
+ // XXX, this should be some struct?
+ // GXRenderModeObj GXNtsc480IntDf;
+ //GXRenderModeObj GXNtsc480Int;
++#endif
++
+ void GXReadXfRasMetric(u32* xf_wait_in, u32* xf_wait_out, u32* ras_busy, u32* clocks) {
+     STUB_LOG();
+     *xf_wait_in = 0;
+diff --git a/src/dusk/version.cpp b/src/dusk/version.cpp
+index fe98195..0c1b242 100644
+--- a/src/dusk/version.cpp
++++ b/src/dusk/version.cpp
+@@ -1,6 +1,11 @@
++#include <dolphin/dvd.h>
++#include <string_view>
+ #include "dusk/version.hpp"
+-
++#if DUSK_PLATFORM_PS3
++#include <dolphin/os.h>
++#else
+ #include "dusk/logging.h"
++#endif
+ 
+ namespace dusk::version {
+ 
+@@ -11,17 +16,23 @@ static GameVersion gameVersion;
+ static DVDDiskID diskId;
+ 
+ void init() {
+-    versionInitialized = true;
+-
+     if (!DVDLowReadDiskID(&diskId, nullptr)) {
++#if DUSK_PLATFORM_PS3
++        OSPanic(__FILE__, __LINE__, "Could not read the mounted disc ID");
++#else
+         DuskLog.fatal("DVDLowReadDiskID failed to return instantly.");
++#endif
+     }
+ 
+     std::string_view company(diskId.company, sizeof(diskId.company));
+     std::string_view game(diskId.gameName, sizeof(diskId.gameName));
+ 
+     if (company != "01"sv) {
++#if DUSK_PLATFORM_PS3
++        OSPanic(__FILE__, __LINE__, "Wrong company ID in disc: %.2s", company.data());
++#else
+         DuskLog.fatal("Wrong company ID in disc: {}", company);
++#endif
+     }
+ 
+     if (game == "GZ2E"sv) {
+@@ -40,10 +51,19 @@ void init() {
+         gameVersion = GameVersion::WiiJpn;
+     } else {
+         // TODO: Handle remaining valid versions.
++#if DUSK_PLATFORM_PS3
++        OSPanic(__FILE__, __LINE__, "Unsupported game version in disc: %.4s", game.data());
++#else
+         DuskLog.fatal("Unknown/unsupported game version in disc: {}", game);
++#endif
+     }
+ 
++    versionInitialized = true;
++#if DUSK_PLATFORM_PS3
++    OSReport("Loaded game disc is %.4s%.2s\n", game.data(), company.data());
++#else
+     DuskLog.info("Loaded game disc is {}{}", game, company);
++#endif
+ }
+ 
+ bool isGcn() {
+diff --git a/src/f_ap/f_ap_game.cpp b/src/f_ap/f_ap_game.cpp
+index 6d8c621..f6a07d3 100644
+--- a/src/f_ap/f_ap_game.cpp
++++ b/src/f_ap/f_ap_game.cpp
+@@ -821,7 +821,10 @@ void fapGm_Execute() {
+     #endif
+ 
+ #if TARGET_PC
+-    duskExecute();
++    {
++        ZoneScopedN("dusk: autosave, mods, gamepad colour");
++        duskExecute();
++    }
+ #endif
+ 
+ #ifdef TARGET_PC
+@@ -832,13 +835,20 @@ void fapGm_Execute() {
+ 
+     cCt_Counter(0);
+ #if TARGET_PC
+-    dComIfGp_particle_calcMenu();
++    {
++        ZoneScopedN("particle calcMenu");
++        dComIfGp_particle_calcMenu();
++    }
+     const dusk::gamemode::GameMode* gameMode =
+         dusk::gamemode::getGameModeManager().getCurrentGameMode();
+     if (gameMode) {
++        ZoneScopedN("dusk: game mode tick");
+         gameMode->invokeOnTickFunction();
+     }
+-    dusk::AchievementSystem::get().tick();
++    {
++        ZoneScopedN("dusk: achievements tick");
++        dusk::AchievementSystem::get().tick();
++    }
+     dusk::menu_pointer::end_game_frame();
+ #endif
+ }
+diff --git a/src/f_pc/f_pc_draw.cpp b/src/f_pc/f_pc_draw.cpp
+index 8c53618..c9d1820 100644
+--- a/src/f_pc/f_pc_draw.cpp
++++ b/src/f_pc/f_pc_draw.cpp
+@@ -13,6 +13,12 @@
+ #include "dusk/logging.h"
+ #endif
+ 
++#if DUSK_PLATFORM_PS3
++// The PS3 profiler (ps3/game_profile.cpp): each process's time, charged to its profile name.
++extern "C" void ps3_proc_begin(short profname, int draw);
++extern "C" void ps3_proc_end(void);
++#endif
++
+ int fpcDw_Execute(base_process_class* i_proc) {
+     if (!fpcPause_IsEnable(i_proc, 2)) {
+         layer_class* save_layer;
+@@ -27,7 +33,13 @@ int fpcDw_Execute(base_process_class* i_proc) {
+         }
+     
+         fpcLy_SetCurrentLayer(i_proc->layer_tag.layer);
++#if DUSK_PLATFORM_PS3
++        ps3_proc_begin(i_proc->profname, 1);
+         ret = draw_func(i_proc);
++        ps3_proc_end();
++#else
++        ret = draw_func(i_proc);
++#endif
+         fpcLy_SetCurrentLayer(save_layer);
+         return ret;
+     }
+diff --git a/src/f_pc/f_pc_executor.cpp b/src/f_pc/f_pc_executor.cpp
+index b2a343a..11a5cab 100644
+--- a/src/f_pc/f_pc_executor.cpp
++++ b/src/f_pc/f_pc_executor.cpp
+@@ -29,11 +29,24 @@ BOOL fpcEx_IsExist(fpc_ProcID i_id) {
+     }
+ }
+ 
++#if DUSK_PLATFORM_PS3
++// The PS3 profiler (ps3/game_profile.cpp): each process's time, charged to its profile name.
++extern "C" void ps3_proc_begin(short profname, int draw);
++extern "C" void ps3_proc_end(void);
++#endif
++
+ int fpcEx_Execute(base_process_class* i_proc) {
+     if (i_proc->state.init_state != 2 || fpcPause_IsEnable(i_proc, 1) == TRUE)
+         return 0;
+ 
++#if DUSK_PLATFORM_PS3
++    ps3_proc_begin(i_proc->profname, 0);
++    const int ret = fpcBs_Execute(i_proc);
++    ps3_proc_end();
++    return ret;
++#else
+     return fpcBs_Execute(i_proc);
++#endif
+ }
+ 
+ int fpcEx_ToLineQ(base_process_class* i_proc) {
+diff --git a/src/f_pc/f_pc_manager.cpp b/src/f_pc/f_pc_manager.cpp
+index b9952a2..45fe870 100644
+--- a/src/f_pc/f_pc_manager.cpp
++++ b/src/f_pc/f_pc_manager.cpp
+@@ -27,6 +27,13 @@
+ #include "m_Do/m_Do_graphic.h"
+ 
+ #include <tracy/Tracy.hpp>
++
++#if DUSK_PLATFORM_PS3
++// Frame profiler (ps3/reference_gx.c). Phase numbers match PS3_PERF_* in ps3/reference_gx.h.
++extern "C" unsigned long long ps3_perf_now(void);
++extern "C" void ps3_perf_add(int phase, unsigned long long start);
++extern "C" void ps3_perf_frame(unsigned long long start);
++#endif
+ #endif
+ 
+ void fpcM_Draw(void* i_proc) {
+@@ -53,6 +60,7 @@ void fpcM_Management(fpcM_ManagementFunc i_preExecuteFn, fpcM_ManagementFunc i_p
+     ZoneScoped;
+     MtxInit();
+     if (!fapGm_HIO_c::isCaptureScreen()) {
++        ZoneScopedN("peekZdata");
+         dComIfGd_peekZdata();
+     }
+     fapGm_HIO_c::executeCaptureScreen();
+@@ -79,38 +87,58 @@ void fpcM_Management(fpcM_ManagementFunc i_preExecuteFn, fpcM_ManagementFunc i_p
+ 
+             // The main loop manages painting when simulation and presentation are separated.
+             IF_DUSK_BLOCK(!dusk::game_clock::g_frameTiming.separatePresentation)
++#if DUSK_PLATFORM_PS3
++            const auto paintStart = ps3_perf_now();
++            cAPIGph_Painter();
++            ps3_perf_add(3 /* PS3_PERF_PAINT */, paintStart);
++#else
+             cAPIGph_Painter();
++#endif
+             IF_DUSK_BLOCK_END
+ 
+             if (!dPa_control_c::isStatus(1)) {
++                ZoneScopedN("fpc: delete objects");
+                 fpcDt_Handler();
+             } else {
+                 dPa_control_c::offStatus(1);
+             }
+ 
+-            if (!fpcPi_Handler()) {
+-                JUT_ASSERT(353, FALSE);
++            {
++                ZoneScopedN("fpc: priority changes");
++                if (!fpcPi_Handler()) {
++                    JUT_ASSERT(353, FALSE);
++                }
+             }
+ 
+-            if (!fpcCt_Handler()) {
+-                JUT_ASSERT(357, FALSE);
++            {
++                ZoneScopedN("fpc: create objects");
++                if (!fpcCt_Handler()) {
++                    JUT_ASSERT(357, FALSE);
++                }
+             }
+ 
+             if (i_preExecuteFn != NULL) {
++                ZoneScopedN("interp: begin record");
+                 i_preExecuteFn();
+             }
+ 
+             if (!fapGm_HIO_c::isCaptureScreen()) {
++                ZoneScopedN("fpc: update all (outside objects)");
+                 fpcEx_Handler((fpcLnIt_QueueFunc)fpcM_Execute);
+             }
+ 
+             if (!fapGm_HIO_c::isCaptureScreen() || fapGm_HIO_c::getCaptureScreenDivH() != 1) {
++                ZoneScopedN("fpc: draw all (outside objects)");
+                 fpcDw_Handler((fpcDw_HandlerFuncFunc)fpcM_DrawIterater, (fpcDw_HandlerFunc)fpcM_Draw);
+             }
+ 
+-            IF_DUSK(dComIfGp_drawSimpleModel());
++            {
++                ZoneScopedN("drawSimpleModel");
++                IF_DUSK(dComIfGp_drawSimpleModel());
++            }
+ 
+             if (i_postExecuteFn != NULL) {
++                ZoneScopedN("interp end record + scene/overlap/camera managers");
+                 i_postExecuteFn();
+             }
+ 
+diff --git a/src/helpers/string.cpp b/src/helpers/string.cpp
+index 67b8115..d0523f9 100644
+--- a/src/helpers/string.cpp
++++ b/src/helpers/string.cpp
+@@ -1,5 +1,6 @@
+ #include "helpers/string.hpp"
+ 
++#include <dolphin/os.h>
+ #include <fmt/format.h>
+ 
+ namespace {
+diff --git a/src/m_Do/m_Do_graphic.cpp b/src/m_Do/m_Do_graphic.cpp
+index 6bc98b2..3a2a63f 100644
+--- a/src/m_Do/m_Do_graphic.cpp
++++ b/src/m_Do/m_Do_graphic.cpp
+@@ -1755,7 +1755,7 @@ void mDoGph_gInf_c::bloom_c::draw() {
+             mDoGph_drawFilterQuad(4, 4);
+         }
+         if (enabled) {
+-#ifdef TARGET_PC
++#if TARGET_PC && !DUSK_PLATFORM_PS3
+             GXCreateFrameBuffer(width, height);
+ #else
+             // Store off m_buffer to copy over again at the end.
+@@ -1897,7 +1897,7 @@ void mDoGph_gInf_c::bloom_c::draw() {
+             GXSetTexCopyDst(width / 4, height / 4, GX_TF_RGBA8, GX_FALSE);
+             GXCopyTex(zBufferTex, GX_FALSE);
+ 
+-#ifdef TARGET_PC
++#if TARGET_PC && !DUSK_PLATFORM_PS3
+             GXRestoreFrameBuffer();
+ #else
+             // Copy back m_buffer to screen.
+@@ -2184,7 +2184,9 @@ int mDoGph_Painter() {
+     }
+ 
+ #if TARGET_PC
++#if !DUSK_PLATFORM_PS3
+     dusk::g_imguiConsole.PreDraw();
++#endif
+ #endif
+ 
+     #if DEBUG
+@@ -2833,7 +2835,9 @@ int mDoGph_Painter() {
+     #endif
+ 
+ #if TARGET_PC
++#if !DUSK_PLATFORM_PS3
+     dusk::g_imguiConsole.PostDraw();
++#endif
+ #endif
+ 
+     mDoGph_gInf_c::endRender();
+diff --git a/src/m_Do/m_Do_machine.cpp b/src/m_Do/m_Do_machine.cpp
+index 3d0acca..e293b1d 100644
+--- a/src/m_Do/m_Do_machine.cpp
++++ b/src/m_Do/m_Do_machine.cpp
+@@ -862,7 +862,11 @@ int mDoMch_Create() {
+ #endif
+     archiveHeapSize *= 2;
+     j2dHeapSize *= 2;
++#if DUSK_PLATFORM_PS3
++    gameHeapSize *= 6; // PS3: 256MB console, the arena is shared with the RSX FIFO
++#else
+     gameHeapSize *= 20; // NOTE: increased from 2 to 20 to try to solve heap alloc crashes. maybe do a better fix later
++#endif
+ #endif
+ 
+     JFWSystem::setSysHeapSize(arenaSize);
+diff --git a/src/m_Do/m_Do_main.cpp b/src/m_Do/m_Do_main.cpp
+index e713e13..3fa6627 100644
+--- a/src/m_Do/m_Do_main.cpp
++++ b/src/m_Do/m_Do_main.cpp
+@@ -35,6 +35,14 @@
+ #include "m_Do/m_Do_printf.h"
+ #include "m_Do/m_Do_ext2.h"
+ #include <cstring>
++#if DUSK_PLATFORM_PS3
++#include "JSystem/JUtility/JUTVideo.h"
++#ifndef DUSKLIGHT_PS3_WIDESCREEN
++#define DUSKLIGHT_PS3_WIDESCREEN 1
++#endif
++#include <chrono>
++#include <thread>
++#endif
+ 
+ #include "dusk/app_info.hpp"
+ #include "dusk/audio/DuskAudioSystem.h"
+@@ -98,6 +106,16 @@
+ #include <system_error>
+ #include <thread>
+ 
++#if DUSK_PLATFORM_PS3
++// Frame profiler (ps3/reference_gx.c). Phase numbers match PS3_PERF_* in ps3/reference_gx.h.
++extern "C" unsigned long long ps3_perf_now(void);
++extern "C" void ps3_perf_add(int phase, unsigned long long start);
++extern "C" void ps3_perf_frame(unsigned long long start);
++// The frame limiter and its setting (ps3/vi.cpp, ps3/debug_menu.cpp).
++void ps3_vi_pace(u32 interval);
++extern "C" unsigned ps3_frame_interval(void);
++#endif
++
+ #ifdef __APPLE__
+ #include <TargetConditionals.h>
+ #endif
+@@ -229,6 +247,70 @@ void main01(void) {
+ 
+     dusk::game_clock::initialize();
+ 
++#if DUSK_PLATFORM_PS3
++    // The GX render target is the EFB itself; render-size math (bloom, map) uses its real size.
++    JUTVideo::getManager()->setRenderSize(JUTVideo::getManager()->getFbWidth(),
++                                          JUTVideo::getManager()->getEfbHeight());
++    while (dusk::IsRunning) {
++        const auto frameStart = ps3_perf_now();
++        if (!aurora_begin_frame()) {
++            break;
++        }
++        // The one frame limiter (ps3/vi.cpp): 30 fps, 60 fps or none, from the debug menu.
++        ps3_vi_pace(ps3_frame_interval());
++#if DUSKLIGHT_PS3_WIDESCREEN
++        // Anamorphic 16:9 like the desktop build (808x448 layout in the 608x448 EFB); the RSX
++        // present stretches it to the full 16:9 output.
++        mDoGph_gInf_c::onWide();
++#endif
++        const auto timing = dusk::game_clock::advance();
++        if (timing.separatePresentation) {
++            // 60 fps / uncapped: the game still ticks at 30 Hz; frames in between are interpolated, as on PC.
++            if (timing.numSimTicks > 0) {
++                dusk::interp::begin_frame(0.0f);
++                for (int i = 0; i < timing.numSimTicks; ++i) {
++                    // When a capture is pending, it has to be painted before the next sim tick.
++                    if (dMw_isCapturePending()) {
++                        break;
++                    }
++                    if (timing.interpolating) {
++                        dusk::interp::begin_sim_tick();
++                    }
++                    dusk::game_clock::begin_sim_tick();
++                    mDoCPd_c::read();
++                    auto phaseStart = ps3_perf_now();
++                    fapGm_Execute();
++                    ps3_perf_add(2 /* PS3_PERF_GAME */, phaseStart);
++                    phaseStart = ps3_perf_now();
++                    mDoAud_Execute();
++                    ps3_perf_add(4 /* PS3_PERF_AUDIO */, phaseStart);
++                    dusk::game_clock::commit_sim_tick();
++                }
++            }
++            const float step = timing.interpolating ? dusk::game_clock::sample_interpolation_step() : 1.0f;
++            const auto paintStart = ps3_perf_now();
++            dusk::interp::begin_presentation(step);
++            fpcM_DrawIterater((fpcM_DrawIteraterFunc)fpcM_Draw);
++            cAPIGph_Painter();
++            dusk::interp::end_presentation();
++            // Counted in both, so the heartbeat's logic (game - paint) stays the simulation alone.
++            ps3_perf_add(2 /* PS3_PERF_GAME */, paintStart);
++            ps3_perf_add(3 /* PS3_PERF_PAINT */, paintStart);
++        } else {
++            dusk::game_clock::begin_sim_tick();
++            mDoCPd_c::read();
++            auto phaseStart = ps3_perf_now();
++            fapGm_Execute();
++            ps3_perf_add(2 /* PS3_PERF_GAME */, phaseStart);
++            phaseStart = ps3_perf_now();
++            mDoAud_Execute();
++            ps3_perf_add(4 /* PS3_PERF_AUDIO */, phaseStart);
++            dusk::game_clock::commit_sim_tick();
++        }
++        aurora_end_frame();
++        ps3_perf_frame(frameStart);
++    }
++#else
+     do {
+         // 1. Update Window Events
+         const AuroraEvent* event = aurora_update();
+@@ -367,6 +449,7 @@ void main01(void) {
+     exit:;
+     dusk::mods::ModLoader::instance().shutdown();
+     dusk::ui::shutdown();
++#endif
+ }
+ 
+ static bool IsBackendAvailable(AuroraBackend backend) {
+@@ -545,6 +628,35 @@ static void mods_init(const std::filesystem::path& mods_dir) {
+ // =========================================================================
+ // PC ENTRY POINT
+ // =========================================================================
++#if DUSK_PLATFORM_PS3
++// PS3 entry: the disc image is already mounted and the RSX GX backend is running.
++int ps3_game_main() {
++    dusk::OSReportReallyForceEnable = true;
++    dusk::registerSettings();
++    // Dusk bloom renders into offscreen framebuffers the GX hardware path does not have; the
++    // GameCube bloom works within the EFB.
++    dusk::getSettings().game.bloomMode.setValue(dusk::BloomMode::Classic);
++    dusk::getSettings().game.depthOfFieldMode.setValue(dusk::DepthOfFieldMode::Classic);
++    dusk::IsGameLaunched = true;
++    dusk::version::init();
++    LanguageInit();
++
++    mDoMain::sPowerOnTime = DUSK_IF_ELSE(OSGetSystemTime(), OSGetTime());
++
++    static mDoRstData sResetData = {0};
++    mDoRst::setResetData(&sResetData);
++    mDoRst::offReset();
++    mDoRst::setLogoScnFlag(0);
++
++    dComIfG_ct();
++    mDoDvdThd::SyncWidthSound = false;
++
++    OSReport("Starting main01 (Game Loop)...\n");
++    main01();
++    return 0;
++}
++#endif
++
+ int game_main(int argc, char* argv[]) {
+     // On iOS, when connected to an external monitor, SDLUIKitSceneDelegate scene:willConnectToSession:
+     // can call our main function again. Explicitly guard against this reinitialization.
+@@ -991,10 +1103,6 @@ int game_main(int argc, char* argv[]) {
+ }
+ 
+ 
+-bool JKRHeap::dump_sort() {
+-    return true;
+-}
+-
+ #ifdef __MWERKS__
+ template <typename T>
+ JHIComPortManager<T>* JHIComPortManager<T>::instance = nullptr;
+diff --git a/src/dusk/OSMessage.cpp b/src/dusk/OSMessage.cpp
+new file mode 100755
+index 0000000..2dcd566
+--- /dev/null
++++ b/src/dusk/OSMessage.cpp
+@@ -0,0 +1,129 @@
++#include <dolphin/os.h>
++
++#include "dusk/main.h"
++
++#include <condition_variable>
++#include <memory>
++#include <mutex>
++#include <unordered_map>
++
++// Side-table for native synchronization per OSMessageQueue
++struct PCMessageQueueData {
++    std::mutex mtx;
++    std::condition_variable cvSend;     // Notified when space becomes available
++    std::condition_variable cvReceive;  // Notified when a message arrives
++};
++
++// Lazy-initialized to avoid DLL static init crashes
++static std::mutex& GetMsgQueueMapMutex() {
++    static std::mutex mtx;
++    return mtx;
++}
++static std::unordered_map<OSMessageQueue*, std::unique_ptr<PCMessageQueueData>>& GetMsgQueueMap() {
++    static std::unordered_map<OSMessageQueue*, std::unique_ptr<PCMessageQueueData>> map;
++    return map;
++}
++
++static PCMessageQueueData& GetMsgQueueData(OSMessageQueue* mq) {
++    std::lock_guard<std::mutex> lock(GetMsgQueueMapMutex());
++    auto& map = GetMsgQueueMap();
++    auto it = map.find(mq);
++    if (it == map.end()) {
++        auto result = map.emplace(mq, std::make_unique<PCMessageQueueData>());
++        return *result.first->second;
++    }
++    return *it->second;
++}
++
++void ClearMsgQueueMap() {
++    std::lock_guard<std::mutex> lock(GetMsgQueueMapMutex());
++    auto& map = GetMsgQueueMap();
++    for (auto & [_, value] : map) {
++        value->cvReceive.notify_all();
++        value->cvSend.notify_all();
++    }
++    map.clear();
++}
++
++void OSInitMessageQueue(OSMessageQueue* mq, OSMessage* msgArray, s32 msgCount) {
++    if (!mq) return;
++    mq->queueSend.head = mq->queueSend.tail = nullptr;
++    mq->queueReceive.head = mq->queueReceive.tail = nullptr;
++    mq->msgArray   = msgArray;
++    mq->msgCount   = msgCount;
++    mq->firstIndex = 0;
++    mq->usedCount  = 0;
++    GetMsgQueueData(mq);  // Ensure side-table entry exists
++}
++
++int OSSendMessage(OSMessageQueue* mq, void* msg, s32 flags) {
++    if (!mq) return 0;
++
++    PCMessageQueueData& data = GetMsgQueueData(mq);
++    std::unique_lock<std::mutex> lock(data.mtx);
++
++    if (mq->usedCount >= mq->msgCount) {
++        if (flags == OS_MESSAGE_NOBLOCK) return 0;
++        // BLOCK: wait until space is available
++        data.cvSend.wait(lock, [mq] { return mq->usedCount < mq->msgCount || dusk::IsShuttingDown; });
++    }
++    if (dusk::IsShuttingDown) {
++        return 0;
++    }
++
++    s32 idx = (mq->firstIndex + mq->usedCount) % mq->msgCount;
++    ((OSMessage*)mq->msgArray)[idx] = msg;
++    mq->usedCount++;
++
++    data.cvReceive.notify_one();
++    return 1;
++}
++
++BOOL OSReceiveMessage(OSMessageQueue* mq, OSMessage* msg, s32 flags) {
++    if (!mq) return 0;
++
++    PCMessageQueueData& data = GetMsgQueueData(mq);
++    std::unique_lock<std::mutex> lock(data.mtx);
++
++    if (mq->usedCount == 0) {
++        if (flags == OS_MESSAGE_NOBLOCK) return 0;
++        // BLOCK: wait until a message arrives
++        data.cvReceive.wait(lock, [mq] { return mq->usedCount > 0 || dusk::IsShuttingDown; });
++    }
++    if (dusk::IsShuttingDown) {
++        return 0;
++    }
++
++    if (msg) {
++        *(OSMessage*)msg = ((OSMessage*)mq->msgArray)[mq->firstIndex];
++    }
++    mq->firstIndex = (mq->firstIndex + 1) % mq->msgCount;
++    mq->usedCount--;
++
++    data.cvSend.notify_one();
++    return 1;
++}
++
++int OSJamMessage(OSMessageQueue* mq, void* msg, s32 flags) {
++    if (!mq) return 0;
++
++    PCMessageQueueData& data = GetMsgQueueData(mq);
++    std::unique_lock<std::mutex> lock(data.mtx);
++
++    if (mq->usedCount >= mq->msgCount) {
++        if (flags == OS_MESSAGE_NOBLOCK) return 0;
++        // BLOCK: wait until space is available
++        data.cvSend.wait(lock, [mq] { return mq->usedCount < mq->msgCount || dusk::IsShuttingDown; });
++    }
++    if (dusk::IsShuttingDown) {
++        return 0;
++    }
++
++    // Jam inserts at the front of the queue
++    mq->firstIndex = (mq->firstIndex - 1 + mq->msgCount) % mq->msgCount;
++    ((OSMessage*)mq->msgArray)[mq->firstIndex] = msg;
++    mq->usedCount++;
++
++    data.cvReceive.notify_one();
++    return 1;
++}

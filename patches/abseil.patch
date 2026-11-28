@@ -1,0 +1,49 @@
+diff --git a/absl/base/internal/unscaledcycleclock.cc b/absl/base/internal/unscaledcycleclock.cc
+index a0bf3a6..6f2b80d 100644
+--- a/absl/base/internal/unscaledcycleclock.cc
++++ b/absl/base/internal/unscaledcycleclock.cc
+@@ -35,6 +35,9 @@
+ #endif
+ 
+ #include "absl/base/internal/sysinfo.h"
++#if defined(__PS3__)
++#include <sys/sys_time.h>
++#endif
+ 
+ namespace absl {
+ ABSL_NAMESPACE_BEGIN
+@@ -85,6 +88,8 @@ int64_t UnscaledCycleClock::Now() {
+ double UnscaledCycleClock::Frequency() {
+ #ifdef __GLIBC__
+   return __ppc_get_timebase_freq();
++#elif defined(__PS3__)
++  return static_cast<double>(sys_time_get_timebase_frequency());
+ #elif defined(_AIX)
+   // This is the same constant value as returned by
+   // __ppc_get_timebase_freq().
+diff --git a/absl/debugging/internal/elf_mem_image.h b/absl/debugging/internal/elf_mem_image.h
+index 19c4952..9e38ddf 100644
+--- a/absl/debugging/internal/elf_mem_image.h
++++ b/absl/debugging/internal/elf_mem_image.h
+@@ -35,7 +35,7 @@
+ #if defined(__ELF__) && !defined(__OpenBSD__) && !defined(__QNX__) && \
+     !defined(__native_client__) && !defined(__asmjs__) &&             \
+     !defined(__wasm__) && !defined(__HAIKU__) && !defined(__sun) &&   \
+-    !defined(__VXWORKS__) && !defined(__hexagon__)
++    !defined(__VXWORKS__) && !defined(__hexagon__) && !defined(__PS3__)
+ #define ABSL_HAVE_ELF_MEM_IMAGE 1
+ #endif
+ 
+diff --git a/absl/time/internal/cctz/src/time_zone_libc.cc b/absl/time/internal/cctz/src/time_zone_libc.cc
+index b509402..3ac9d47 100644
+--- a/absl/time/internal/cctz/src/time_zone_libc.cc
++++ b/absl/time/internal/cctz/src/time_zone_libc.cc
+@@ -60,7 +60,7 @@ auto tm_zone(const std::tm& tm) -> decltype(tzname[0]) {
+   const bool is_dst = tm.tm_isdst > 0;
+   return tzname[is_dst];
+ }
+-#elif defined(__native_client__) || defined(__myriad2__) || \
++#elif defined(__PS3__) || defined(__native_client__) || defined(__myriad2__) || \
+     defined(__EMSCRIPTEN__)
+ // Uses the globals: '_timezone' and 'tzname'.
+ auto tm_gmtoff(const std::tm& tm) -> decltype(_timezone + 0) {

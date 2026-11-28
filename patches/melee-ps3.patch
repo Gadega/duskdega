@@ -1,0 +1,952 @@
+diff --git a/ps3/gx/fpgen.c b/ps3/gx/fpgen.c
+index f585561..d5508ab 100644
+--- a/ps3/gx/fpgen.c
++++ b/ps3/gx/fpgen.c
+@@ -341,10 +341,420 @@ void fp_tex_t(FpProg* p, int dst, int src, int unit)
+     put(line);
+ }
+ 
++// ---- Register compaction (Dusklight PS3) ------------------------------------------------------------------------
++// The TEV generator gives every role its own temp (PREV R1, REG0-2 R2-R4, the texel R5, inputs a-d R6-R9, fog, ...),
++// so most programs use 10 or more full-precision registers. The RSX keeps fewer fragments in flight the more
++// registers a program uses, so the count bounds fill rate. This pass renames each register's live ranges onto the
++// fewest physical registers, from liveness on the straight-line ucode. R0 (the colour output) is never renamed,
++// nor is anything in a program that exports depth (R1.z).
++
++unsigned fp_stats_programs, fp_stats_regs_before, fp_stats_regs_after;
++static bool s_compact = true;
++
++void fp_set_compaction(bool on)
++{
++    s_compact = on;
++}
++
++static int op_sources(u32 w0)
++{
++    int op = (int) ((w0 >> 24) & 0x3F);
++
++    if (op == FOP_TEX || op == FOP_TXP) {
++        return 1;
++    }
++    return num_sources(op);
++}
++
++#define FP_REGS 64
++#define FP_MAXSEG (FP_MAXI * 2)
++
++unsigned fp_stats_skipped;
++
++// ---- Copy propagation (Dusklight PS3) ----------------------------------------------------------------------------
++// The TEV generator copies each combiner input into a temp (MOV) before the combiner reads it. A full, unsaturated
++// MOV whose source is an input, a constant or an unchanged temp can be read directly instead: each reader takes the
++// MOV's source with the swizzles composed and the signs combined, as long as the instruction keeps the NV40 rules
++// (one interpolated input, one inline constant). A MOV left with no reader before its register is written again in
++// full is removed.
++
++unsigned fp_stats_instr_before, fp_stats_instr_after;
++static bool s_propagate = true;
++
++void fp_set_propagation(bool on)
++{
++    s_propagate = on;
++}
++
++static int instr_input(const u32* w, int ns)
++{
++    int j;
++
++    for (j = 0; j < ns; j++) {
++        if ((w[1 + j] & 3) == FS_INPUT) {
++            return (int) ((w[0] >> 13) & 0xF);
++        }
++    }
++    return -1;
++}
++
++static void remove_instr(FpProg* p, int i)
++{
++    memmove(&p->w[i], &p->w[i + 1], sizeof(p->w[0]) * (size_t) (p->n - i - 1));
++    memmove(&p->kc[i], &p->kc[i + 1], sizeof(p->kc[0]) * (size_t) (p->n - i - 1));
++    p->n--;
++}
++
++// Where a temp's lane came from, when an unsaturated MOV wrote it: the MOV, and the source lane it copied. A
++// provenance whose source temp was written since stays, marked stale: readers of it can no longer read the source
++// directly, but they still need the MOV.
++static u32 lanes_read(const u32* w, int k);
++
++typedef struct Prov {
++    s16 mov; // instruction index, -1: not from a MOV
++    u8 type, index, neg, lane;
++    bool fresh;
++} Prov;
++
++static void propagate(FpProg* p)
++{
++    static Prov prov[64][4];
++    static bool needed[FP_MAXI], is_mov[FP_MAXI];
++    int i, j, k, r, c;
++
++    for (r = 0; r < 64; r++) {
++        for (c = 0; c < 4; c++) {
++            prov[r][c].mov = -1;
++        }
++    }
++    for (i = 0; i < p->n; i++) {
++        u32* w = p->w[i];
++        int op = (int) ((w[0] >> 24) & 0x3F), ns = op_sources(w[0]), dst = (int) ((w[0] >> 1) & 0x3F);
++        int mask = (int) ((w[0] >> 9) & 0xF);
++        bool tex = op == FOP_TEX || op == FOP_TXP;
++        int input = instr_input(w, ns), konst = p->kc[i];
++        u32 msrc;
++
++        needed[i] = true;
++        is_mov[i] = false;
++        // Rewrite each temp source whose read lanes all come, fresh, from one MOV source.
++        for (k = 0; k < ns; k++) {
++            u32 sb = w[1 + k], lanes, swz, nswz = 0;
++            int rr = (int) ((sb >> 2) & 0x3F), first = -1, stype, sindex, sneg;
++            bool ok = true;
++
++            if ((sb & 3) != FS_TEMP || rr == 0) {
++                continue;
++            }
++            lanes = lanes_read(w, k);
++            swz = (sb >> 9) & 0xFF;
++            for (c = 0; c < 4; c++) {
++                const Prov* pv = &prov[rr][(swz >> (2 * c)) & 3];
++
++                if (!((lanes >> ((swz >> (2 * c)) & 3)) & 1)) {
++                    continue;
++                }
++                if (pv->mov < 0) {
++                    ok = false;
++                } else if (first < 0) {
++                    first = c;
++                } else {
++                    const Prov* f = &prov[rr][(swz >> (2 * first)) & 3];
++
++                    if (pv->type != f->type || pv->index != f->index || pv->neg != f->neg) {
++                        ok = false;
++                    }
++                }
++                if (pv->mov >= 0 && !pv->fresh) {
++                    ok = false;
++                }
++            }
++            if (first < 0) {
++                continue; // no lane read comes from a MOV
++            }
++            {
++                const Prov* f = &prov[rr][(swz >> (2 * first)) & 3];
++
++                stype = f->type;
++                sindex = f->index;
++                sneg = f->neg;
++            }
++            if (ok && tex) {
++                ok = false;
++            }
++            if (ok && stype == FS_INPUT && input >= 0 && input != sindex) {
++                ok = false;
++            }
++            if (ok && stype == FS_CONST && konst >= 0 && konst != sindex) {
++                ok = false;
++            }
++            if (!ok) {
++                // These lanes are read as they are: the MOVs that wrote them stay.
++                for (c = 0; c < 4; c++) {
++                    const Prov* pv = &prov[rr][(swz >> (2 * c)) & 3];
++
++                    if (((lanes >> ((swz >> (2 * c)) & 3)) & 1) && pv->mov >= 0) {
++                        needed[pv->mov] = true;
++                        is_mov[pv->mov] = false;
++                    }
++                }
++                continue;
++            }
++            for (c = 0; c < 4; c++) {
++                const Prov* pv = &prov[rr][(swz >> (2 * c)) & 3];
++
++                nswz |= (u32) (pv->mov >= 0 ? pv->lane : 0) << (2 * c);
++            }
++            w[1 + k] = (u32) stype | (stype == FS_TEMP ? (u32) sindex << 2 : 0) | nswz << 9 |
++                       ((((sb >> 17) & 1) ^ (u32) sneg) << 17) |
++                       (sb & ~((0x3Fu << 2) | (0xFFu << 9) | (1u << 17) | 3u));
++            if (stype == FS_INPUT) {
++                input = sindex;
++                w[0] = (w[0] & ~(0xFu << 13)) | (u32) sindex << 13;
++                if (sindex >= FIN_TC0) {
++                    w[3] |= 0x7FCu << 19;
++                }
++            } else if (stype == FS_CONST) {
++                konst = sindex;
++                p->kc[i] = sindex;
++            }
++        }
++        // The MOV's source as it now reads (after the rewrite above): a chain of MOVs points at the first source.
++        msrc = w[1];
++        if (dst == 0) {
++            continue;
++        }
++        // The write: the lanes written lose their old provenance; provenances copied from this temp go stale.
++        for (r = 0; r < 64; r++) {
++            for (c = 0; c < 4; c++) {
++                if (prov[r][c].mov >= 0 && prov[r][c].type == FS_TEMP && prov[r][c].index == dst) {
++                    prov[r][c].fresh = false;
++                }
++            }
++        }
++        for (c = 0; c < 4; c++) {
++            if (mask & (1 << c)) {
++                prov[dst][c].mov = -1;
++            }
++        }
++        // An unsaturated MOV from something other than its own register records where each lane came from.
++        if (op == FOP_MOV && !(w[0] >> 31) && !(p->depth && dst == 1) &&
++            !((msrc & 3) == FS_TEMP && (int) ((msrc >> 2) & 0x3F) == dst)) {
++            u32 sswz = (msrc >> 9) & 0xFF;
++            int stype = (int) (msrc & 3);
++            int sindex = stype == FS_TEMP ? (int) ((msrc >> 2) & 0x3F)
++                         : stype == FS_INPUT ? (int) ((w[0] >> 13) & 0xF) : p->kc[i];
++
++            for (c = 0; c < 4; c++) {
++                if (mask & (1 << c)) {
++                    Prov* pv = &prov[dst][c];
++
++                    pv->mov = (s16) i;
++                    pv->type = (u8) stype;
++                    pv->index = (u8) sindex;
++                    pv->neg = (u8) ((msrc >> 17) & 1);
++                    pv->lane = (u8) ((sswz >> (2 * c)) & 3);
++                    pv->fresh = true;
++                }
++            }
++            needed[i] = false;
++            is_mov[i] = true;
++        }
++    }
++    // MOVs nothing reads directly any more go. Walking back keeps the indices of the ones before valid.
++    for (i = p->n - 1; i >= 0; i--) {
++        if (is_mov[i] && !needed[i]) {
++            remove_instr(p, i);
++        }
++    }
++    (void) j;
++}
++
++// The lanes (bit per x y z w) of temp source k that instruction w reads: componentwise ops read the swizzled lanes
++// of the lanes they write; dot products, texture fetches and scalar ops read all four swizzled lanes they name.
++static u32 lanes_read(const u32* w, int k)
++{
++    int op = (int) ((w[0] >> 24) & 0x3F), mask = (int) ((w[0] >> 9) & 0xF), c;
++    u32 swz = (w[1 + k] >> 9) & 0xFF, lanes = 0;
++    bool all = op == FOP_DP3 || op == FOP_DP4 || op == FOP_TEX || op == FOP_TXP || op == FOP_RCP ||
++               op == FOP_EX2 || op == FOP_LG2;
++
++    for (c = 0; c < 4; c++) {
++        if (all || (mask & (1 << c))) {
++            lanes |= 1u << ((swz >> (2 * c)) & 3);
++        }
++    }
++    return lanes;
++}
++
++// Liveness per lane: four bits per temp, as two u64 halves (temps 0-15 and 16-31 cover the generators' needs).
++typedef struct LaneSet {
++    u64 lo, hi;
++} LaneSet;
++
++static bool lane_get(const LaneSet* s, int r, int lanes)
++{
++    u64 bits = r < 16 ? s->lo >> (4 * r) : s->hi >> (4 * (r - 16));
++
++    return (bits & (u64) lanes) != 0;
++}
++
++static void lane_set(LaneSet* s, int r, u32 lanes, bool on)
++{
++    u64 m = (u64) (lanes & 0xF) << (4 * (r & 15));
++
++    if (r < 16) {
++        s->lo = on ? s->lo | m : s->lo & ~m;
++    } else {
++        s->hi = on ? s->hi | m : s->hi & ~m;
++    }
++}
++
++// Returns false (and changes nothing) when the program is outside what the pass handles.
++static bool compact(FpProg* p)
++{
++    static s8 wr[FP_MAXI], rd[FP_MAXI][3];
++    static u8 wmask[FP_MAXI], rlanes[FP_MAXI][3];
++    static LaneSet live_in[FP_MAXI + 1];
++    static int wseg[FP_MAXI], rseg[FP_MAXI][3];
++    static int seg_start[FP_MAXSEG], seg_end[FP_MAXSEG], seg_phys[FP_MAXSEG];
++    int busy_until[FP_REGS], cur[FP_REGS];
++    int nseg = 0, i, j, r, k, max_phys = 0;
++
++    if (p->n == 0 || p->depth || p->err) {
++        return false;
++    }
++    for (i = 0; i < p->n; i++) {
++        u32 w0 = p->w[i][0];
++        int ns = op_sources(w0);
++
++        // Temp 0 is the colour output (and what unused sources name): it is never renamed.
++        r = (int) ((w0 >> 1) & 0x3F);
++        if (r >= 32) {
++            return false;
++        }
++        wr[i] = (s8) (r != 0 ? r : -1);
++        wmask[i] = (u8) ((w0 >> 9) & 0xF);
++        for (j = 0; j < 3; j++) {
++            u32 sb = p->w[i][1 + j];
++
++            r = (int) ((sb >> 2) & 0x3F);
++            rd[i][j] = (s8) (j < ns && (sb & 3) == FS_TEMP && r != 0 ? r : -1);
++            if (rd[i][j] >= 32) {
++                return false;
++            }
++            rlanes[i][j] = (u8) (rd[i][j] >= 0 ? lanes_read(p->w[i], j) : 0);
++        }
++    }
++    // Liveness, backward, per lane: live before i = read by i, or live after i and not written by i.
++    memset(&live_in[p->n], 0, sizeof(LaneSet));
++    for (i = p->n - 1; i >= 0; i--) {
++        LaneSet s = live_in[i + 1];
++
++        if (wr[i] >= 0) {
++            lane_set(&s, wr[i], wmask[i], false);
++        }
++        for (j = 0; j < 3; j++) {
++            if (rd[i][j] >= 0) {
++                lane_set(&s, rd[i][j], rlanes[i][j], true);
++            }
++        }
++        live_in[i] = s;
++    }
++    // A lane live at the start is read before anything writes it: leave the program as it is.
++    if (live_in[0].lo != 0 || live_in[0].hi != 0) {
++        fp_stats_skipped++;
++        return false;
++    }
++    // Segments, forward: a write to a register with no live lane before it starts a new one; reads and the writes
++    // while a lane is live stay in the current one.
++    for (r = 0; r < FP_REGS; r++) {
++        cur[r] = -1;
++    }
++    for (i = 0; i < p->n; i++) {
++        for (j = 0; j < 3; j++) {
++            rseg[i][j] = -1;
++            if (rd[i][j] >= 0) {
++                r = rd[i][j];
++                if (cur[r] < 0) {
++                    fp_stats_skipped++;
++                    return false;
++                }
++                rseg[i][j] = cur[r];
++                if (seg_end[cur[r]] < i) {
++                    seg_end[cur[r]] = i;
++                }
++            }
++        }
++        wseg[i] = -1;
++        if (wr[i] >= 0) {
++            r = wr[i];
++            if (cur[r] < 0 || !lane_get(&live_in[i], r, 0xF)) {
++                if (nseg >= FP_MAXSEG) {
++                    return false;
++                }
++                cur[r] = nseg;
++                seg_start[nseg] = i;
++                seg_end[nseg] = i;
++                nseg++;
++            }
++            wseg[i] = cur[r];
++        }
++    }
++    // Linear scan over segments in start order (they were made at their first write): each takes the lowest
++    // register free by then. A register whose last read is the instruction that starts the new segment is free:
++    // the instruction reads the old value before it writes the new one.
++    for (r = 0; r < FP_REGS; r++) {
++        busy_until[r] = -1;
++    }
++    for (k = 0; k < nseg; k++) {
++        int ph;
++
++        for (ph = 1; ph < FP_REGS; ph++) {
++            if (busy_until[ph] <= seg_start[k]) {
++                break;
++            }
++        }
++        if (ph == FP_REGS) {
++            return false;
++        }
++        seg_phys[k] = ph;
++        busy_until[ph] = seg_end[k];
++        if (ph > max_phys) {
++            max_phys = ph;
++        }
++    }
++    for (i = 0; i < p->n; i++) {
++        if (wseg[i] >= 0) {
++            p->w[i][0] = (p->w[i][0] & ~(0x3Fu << 1)) | (u32) seg_phys[wseg[i]] << 1;
++        }
++        for (j = 0; j < 3; j++) {
++            if (rseg[i][j] >= 0) {
++                p->w[i][1 + j] = (p->w[i][1 + j] & ~(0x3Fu << 2)) | (u32) seg_phys[rseg[i][j]] << 2;
++            }
++        }
++    }
++    fp_stats_programs++;
++    fp_stats_regs_before += (unsigned) (p->max_temp + 1 < 2 ? 2 : p->max_temp + 1);
++    p->max_temp = max_phys;
++    fp_stats_regs_after += (unsigned) (p->max_temp + 1 < 2 ? 2 : p->max_temp + 1);
++    return true;
++}
++
+ int fp_end(FpProg* p)
+ {
+     int slots, len, i;
+ 
++    if (!s_text && !p->err) {
++        fp_stats_instr_before += (unsigned) p->n;
++        if (s_propagate) {
++            propagate(p);
++        }
++        fp_stats_instr_after += (unsigned) p->n;
++    }
++    if (s_compact && !s_text) {
++        compact(p);
++    }
+     if (p->n) {
+         p->w[p->n - 1][0] |= 1;
+     }
+diff --git a/ps3/gx/fpgen.h b/ps3/gx/fpgen.h
+index b773e2d..b742b52 100644
+--- a/ps3/gx/fpgen.h
++++ b/ps3/gx/fpgen.h
+@@ -81,5 +81,12 @@ int fp_end(FpProg* p);
+ // The ucode as 32-bit words in RSX order (halfwords swapped), constants inline. Returns words written, or -1.
+ int fp_ucode(const FpProg* p, u32* out, int max_words);
+ int fp_num_regs(const FpProg* p);
++// Register compaction at fp_end (on by default; only when no fp40 text is made). Statistics: programs compacted and
++// their register counts before and after.
++void fp_set_compaction(bool on);
++// Copy propagation and dead MOV removal at fp_end (on by default; only when no fp40 text is made).
++void fp_set_propagation(bool on);
++extern unsigned fp_stats_instr_before, fp_stats_instr_after;
++extern unsigned fp_stats_programs, fp_stats_regs_before, fp_stats_regs_after, fp_stats_skipped;
+ 
+ #endif
+diff --git a/ps3/gx/gp.c b/ps3/gx/gp.c
+index 1290155..7c860d4 100644
+--- a/ps3/gx/gp.c
++++ b/ps3/gx/gp.c
+@@ -801,6 +801,8 @@ void gp_wait_copy(u32 n)
+     if ((s32) (__atomic_load_n(&copies_done, __ATOMIC_SEQ_CST) - n) >= 0) {
+         return;
+     }
++    uint64_t t = ps3_prof_now();
++
+     // An unpublished copy would never run.
+     __GXPipeFlush();
+     ps_mutex_lock(&copy_lock);
+@@ -810,6 +812,7 @@ void gp_wait_copy(u32 n)
+     }
+     __atomic_store_n(&copy_waiting, 0, __ATOMIC_SEQ_CST);
+     ps_mutex_unlock(&copy_lock);
++    ps3_prof_lap(PROF_MAIN_COPY, &t);
+ }
+ 
+ // A/B: the GP thread below the main thread (1100), so the other port threads' wakeups take the GP's hardware
+diff --git a/ps3/gx/rsxdev.h b/ps3/gx/rsxdev.h
+index 605fbf2..9e0044a 100644
+--- a/ps3/gx/rsxdev.h
++++ b/ps3/gx/rsxdev.h
+@@ -159,11 +159,35 @@ typedef struct DevOverlay {
+     const uint32_t* pixels;
+     uint16_t w, h;
+     uint32_t serial;
++    // Stretched over the whole display (Dusklight's debug overlay) instead of centred at a whole scale.
++    bool fullscreen;
+ } DevOverlay;
+ // Shows the A8R8G8B8 rectangle at local src (w x h, pitch bytes) on the screen at 4:3 (16:9 when wide), with
+ // overlay over it (NULL or no pixels: none), and flips.
+ void dev_present(uint32_t src_offset, uint32_t src_pitch, uint32_t w, uint32_t h, bool wide,
+                  const DevOverlay* overlay);
++// The next present calls cb on the GP thread with its picture in local memory (X8R8G8B8 words; slow for the PPE to
++// read, so cb copies it out), after the RSX drew it and before the overlay.
++void dev_request_capture(void (*cb)(const uint32_t* pixels, uint32_t w, uint32_t h, uint32_t pitch));
++// Output (TV) resolution by height: 480, 576, 720 or 1080. dev_output_available asks the system whether the TV
++// takes it; dev_request_output switches at the next present (the display buffers are made again).
++bool dev_output_available(uint32_t height);
++// Tiled local memory (Dusklight): render targets in a tiled region are written far faster than linear ones. The
++// region is transparent to every reader. dev_tiled_pitch gives the pitch a tiled region needs (0: none fits);
++// dev_tile binds region index (0-14) over [offset, offset + size), 64 KB aligned; dev_untile frees the index.
++uint32_t dev_tiled_pitch(uint32_t pitch);
++bool dev_tile(uint32_t index, uint32_t offset, uint32_t size, uint32_t pitch);
++void dev_untile(uint32_t index);
++// ZCull on the depth buffer at offset (w x h), used per draw while the depth test allows it (see rsxdev_cell.c).
++bool dev_zcull_bind(uint32_t offset, uint32_t w, uint32_t h);
++void dev_zcull_unbind(void);
++void dev_set_zcull(int on);
++int dev_zcull(void);
++// The texture cache flushed at every bind (1, the old way) or only after texture memory changed (0).
++void dev_set_tex_flush_always(int on);
++int dev_tex_flush_always(void);
++void dev_request_output(uint32_t height);
++uint32_t dev_output_height(void);
+ // fn runs on each vertical blank of the display, on a system thread. Call after dev_init.
+ void dev_set_vblank(void (*fn)(void));
+ // The flips, the RSX's GET and PUT and the fence labels, as text (step 3 diagnostics).
+diff --git a/ps3/gx/rsxdev_cell.c b/ps3/gx/rsxdev_cell.c
+index 46d83dd..43de01c 100644
+--- a/ps3/gx/rsxdev_cell.c
++++ b/ps3/gx/rsxdev_cell.c
+@@ -41,6 +41,11 @@ static bool cull_cw_on, cull_ccw_on;
+ static u32 disp_w, disp_h, disp_pitch, disp_aspect;
+ static u32 disp_off[FB_COUNT], disp_depth_off;
+ static void* disp_mem[FB_COUNT];
++static void* disp_depth_mem;
++static u32 disp_resolution;
++static volatile u32 output_req;
++// Defined with the overlay below; an output switch makes the overlay upload again.
++static u32 overlay_serial;
+ static volatile u32 flips_done;
+ static u32 flips_queued, disp_next;
+ static u32 present_vp[8][4];
+@@ -198,8 +203,97 @@ void dev_local_free(void* ptr)
+     }
+ }
+ 
++// ---- Texture cache and ZCull (Dusklight PS3) ---------------------------------------------------------------------
++// The texture cache was invalidated at every texture bind, so most draws started with it cold. It only needs a
++// flush once texture memory changed: a CPU write to local memory, or the RSX rendering into a texture (a target
++// change). tex_dirty marks that; the next draw flushes. tex_flush_always is the A/B (the old way).
++static bool tex_dirty = true;
++static volatile int tex_flush_always;
++
++void dev_set_tex_flush_always(int on)
++{
++    tex_flush_always = on;
++}
++
++int dev_tex_flush_always(void)
++{
++    return tex_flush_always;
++}
++
++// ZCull on the EFB depth buffer, direction LESS. It is on for a draw only while the depth test is LESS, LEQUAL or
++// EQUAL and the fragment program does not export depth; a draw that writes depth any other way leaves the culling
++// data unsound, so it is invalidated before ZCull is used again. Depth clears keep it sound.
++static bool zc_bound, zc_enabled, zc_dirty = true;
++static volatile int zc_wanted = 1;
++static bool d_test, d_write, fp_depth;
++static u32 d_func;
++
++void dev_set_zcull(int on)
++{
++    zc_wanted = on;
++    // Depth written while it was off left the culling data behind.
++    zc_dirty = true;
++}
++
++int dev_zcull(void)
++{
++    return zc_wanted;
++}
++
++bool dev_zcull_bind(uint32_t offset, uint32_t w, uint32_t h)
++{
++    s32 r;
++
++    if (zc_bound) {
++        gcmUnbindZcull(0);
++        zc_bound = false;
++    }
++    r = gcmBindZcull(0, offset, (w + 63) & ~63u, (h + 63) & ~63u, 0, GCM_ZCULL_Z24S8, GCM_SURFACE_CENTER_1,
++                     GCM_ZCULL_LESS, GCM_ZCULL_LONES, GCM_SCULL_SFUNC_ALWAYS, 0, 0);
++    zc_bound = r == 0;
++    zc_dirty = true;
++    zc_enabled = false;
++    rsxSetZCullEnable(ctx, GCM_FALSE, GCM_FALSE);
++    ps3_log("rsxdev: zcull at %08x, %ux%u: %s (%d)\n", offset, w, h, zc_bound ? "bound" : "failed", r);
++    return zc_bound;
++}
++
++void dev_zcull_unbind(void)
++{
++    if (zc_bound) {
++        dev_finish();
++        gcmUnbindZcull(0);
++        zc_bound = false;
++        zc_enabled = false;
++    }
++}
++
++static void before_draw(void)
++{
++    bool culls = d_func == GCM_LESS || d_func == GCM_LEQUAL || d_func == GCM_EQUAL;
++    bool use = zc_bound && zc_wanted && d_test && culls && !fp_depth;
++
++    if (tex_dirty || tex_flush_always) {
++        rsxInvalidateTextureCache(ctx, GCM_INVALIDATE_TEXTURE);
++        tex_dirty = false;
++    }
++    if (use && zc_dirty) {
++        rsxSetZCullInvalidate(ctx);
++        zc_dirty = false;
++    }
++    if (use != zc_enabled) {
++        rsxSetZCullEnable(ctx, use ? GCM_TRUE : GCM_FALSE, GCM_FALSE);
++        zc_enabled = use;
++    }
++    // Depth written against the cull direction (or from the program): the culling data no longer bounds the buffer.
++    if (d_test && d_write && (!culls || fp_depth)) {
++        zc_dirty = true;
++    }
++}
++
+ void dev_write_local(void* dst, const void* src, u32 size)
+ {
++    tex_dirty = true;
+     volatile u32* d = dst;
+     const u32* s = src;
+     u32 i;
+@@ -287,6 +381,8 @@ static void set_surface(u32 format, u32 color_offset, u32 color_pitch, u32 depth
+ 
+ void dev_target(const DevTarget* t)
+ {
++    // The last target may be sampled next (an EFB copy).
++    tex_dirty = true;
+     // A colour-only target still names a depth buffer: the last real one, which is at least as large.
+     if (t->depth_pitch != 0) {
+         last_depth_offset = t->depth_offset;
+@@ -314,6 +410,9 @@ void dev_scissor(u32 x, u32 y, u32 w, u32 h)
+ 
+ void dev_depth(bool test, u32 func, bool write)
+ {
++    d_test = test;
++    d_func = func;
++    d_write = write;
+     rsxSetDepthTestEnable(ctx, test ? GCM_TRUE : GCM_FALSE);
+     rsxSetDepthFunc(ctx, func);
+     rsxSetDepthWriteEnable(ctx, write ? GCM_TRUE : GCM_FALSE);
+@@ -430,6 +529,7 @@ void dev_fragment_program(u32 offset, u32 regs, u16 texcoords, u16 texcoords4, b
+     fp.num_regs = (u16) regs;
+     // The colour comes from R0, 32-bit; 0xE is depth export from R1.z, as cgcomp sets it.
+     fp.fp_control = 0x40 | (depth ? 0xE : 0);
++    fp_depth = depth;
+     fp.texcoords = texcoords;
+     fp.texcoord2D = (u16) (texcoords & ~texcoords4);
+     fp.texcoord3D = texcoords4;
+@@ -440,7 +540,9 @@ void dev_texture(int unit, const DevTexture* t)
+ {
+     gcmTexture g;
+ 
+-    rsxInvalidateTextureCache(ctx, GCM_INVALIDATE_TEXTURE);
++    if (tex_flush_always) {
++        rsxInvalidateTextureCache(ctx, GCM_INVALIDATE_TEXTURE);
++    }
+     if (t == NULL) {
+         rsxTextureControl(ctx, (u8) unit, GCM_FALSE, 0, 0, GCM_TEXTURE_MAX_ANISO_1);
+         return;
+@@ -522,6 +624,7 @@ void dev_attribs(const u32 format[16], const u32 offset[16], u32 base, u32 enabl
+ 
+ void dev_draw(u32 prim, u32 count)
+ {
++    before_draw();
+     // The ring is reused: the vertex cache must not keep old data at these offsets.
+     rsxInvalidateVertexCache(ctx);
+     rsxDrawVertexArray(ctx, prim, 0, count);
+@@ -529,6 +632,7 @@ void dev_draw(u32 prim, u32 count)
+ 
+ void dev_draw_indexed(u32 prim, u32 offset, u32 count)
+ {
++    before_draw();
+     // rsxDrawIndexArray writes 0x1714 once; the full invalidate (0x1710, then 0x1714 three times) as dev_draw.
+     rsxInvalidateVertexCache(ctx);
+     rsxDrawIndexArray(ctx, (u8) prim, offset & ~DEV_LOCAL, count, GCM_INDEX_TYPE_16B,
+@@ -601,9 +705,11 @@ static bool init_display(void)
+         }
+         gcmSetDisplayBuffer((u8) i, disp_off[i], disp_pitch, disp_w, disp_h);
+     }
+-    if (dev_local_alloc(64, disp_pitch * disp_h, &disp_depth_off) == NULL) {
++    disp_depth_mem = dev_local_alloc(64, disp_pitch * disp_h, &disp_depth_off);
++    if (disp_depth_mem == NULL) {
+         return false;
+     }
++    disp_resolution = vc.resolution;
+     // Black on all buffers, buffer 0 shown.
+     for (i = 0; i < FB_COUNT; i++) {
+         set_surface(GCM_SURFACE_X8R8G8B8, disp_off[i], disp_pitch, disp_depth_off, disp_pitch, disp_w, disp_h);
+@@ -624,6 +730,115 @@ static bool init_display(void)
+     return true;
+ }
+ 
++static u32 resolution_for(u32 height)
++{
++    switch (height) {
++    case 1080: return VIDEO_RESOLUTION_1080;
++    case 720: return VIDEO_RESOLUTION_720;
++    case 576: return VIDEO_RESOLUTION_576;
++    case 480: return VIDEO_RESOLUTION_480;
++    default: return 0;
++    }
++}
++
++uint32_t dev_tiled_pitch(uint32_t pitch)
++{
++    return gcmGetTiledPitchSize(pitch);
++}
++
++bool dev_tile(uint32_t index, uint32_t offset, uint32_t size, uint32_t pitch)
++{
++    s32 r = gcmSetTileInfo((u8) index, GCM_LOCATION_RSX, offset, size, pitch, GCM_COMPMODE_DISABLED, 0, 0);
++
++    if (r == 0) {
++        r = gcmBindTile((u8) index);
++    }
++    ps3_log("rsxdev: tile %u at %08x, %u KB, pitch %u: %s (%d)\n", index, offset, size >> 10, pitch,
++            r == 0 ? "bound" : "failed", r);
++    return r == 0;
++}
++
++void dev_untile(uint32_t index)
++{
++    gcmUnbindTile((u8) index);
++}
++
++bool dev_output_available(uint32_t height)
++{
++    u32 r = resolution_for(height);
++
++    return r != 0 && videoGetResolutionAvailability(0, r, disp_aspect, 0) == 1;
++}
++
++void dev_request_output(uint32_t height)
++{
++    __atomic_store_n(&output_req, height, __ATOMIC_RELEASE);
++}
++
++uint32_t dev_output_height(void)
++{
++    return disp_h;
++}
++
++// GP thread, at a present: every flip shown and the RSX idle, then new display buffers in the new mode.
++static void apply_output(void)
++{
++    u32 height = __atomic_exchange_n(&output_req, 0, __ATOMIC_ACQ_REL), r = resolution_for(height), old = disp_resolution;
++    videoResolution res;
++    videoConfiguration vc;
++    int i, attempt;
++
++    if (r == 0 || r == disp_resolution) {
++        return;
++    }
++    dev_finish();
++    while (flips_done != flips_queued) {
++        usleep(100);
++    }
++    for (attempt = 0; attempt < 2; attempt++) {
++        u32 want = attempt == 0 ? r : old;
++
++        if (videoGetResolution(want, &res) != 0) {
++            continue;
++        }
++        for (i = 0; i < FB_COUNT; i++) {
++            dev_local_free(disp_mem[i]);
++            disp_mem[i] = NULL;
++        }
++        dev_local_free(disp_depth_mem);
++        disp_depth_mem = NULL;
++        memset(&vc, 0, sizeof(vc));
++        vc.resolution = want;
++        vc.format = VIDEO_BUFFER_FORMAT_XRGB;
++        vc.aspect = disp_aspect;
++        vc.pitch = (u32) res.width * 4;
++        if (videoConfigure(0, &vc, NULL, 0) != 0) {
++            ps3_log("rsxdev: videoConfigure %ux%u failed\n", res.width, res.height);
++            continue;
++        }
++        disp_w = res.width;
++        disp_h = res.height;
++        disp_pitch = disp_w * 4;
++        disp_resolution = want;
++        for (i = 0; i < FB_COUNT; i++) {
++            disp_mem[i] = dev_local_alloc(64, disp_pitch * disp_h, &disp_off[i]);
++            if (disp_mem[i] != NULL) {
++                gcmSetDisplayBuffer((u8) i, disp_off[i], disp_pitch, disp_w, disp_h);
++            }
++        }
++        disp_depth_mem = dev_local_alloc(64, disp_pitch * disp_h, &disp_depth_off);
++        if (disp_mem[0] == NULL || disp_mem[1] == NULL || disp_mem[2] == NULL || disp_depth_mem == NULL) {
++            ps3_log("rsxdev: no memory for %ux%u display buffers\n", disp_w, disp_h);
++            continue;
++        }
++        // The overlay is uploaded again for the new size.
++        overlay_serial = 0;
++        ps3_log("rsxdev: output now %ux%u\n", disp_w, disp_h);
++        return;
++    }
++    ps3_log("rsxdev: could not switch the output resolution\n");
++}
++
+ bool dev_init(void)
+ {
+     host = memalign(1 << 20, HOST_SIZE);
+@@ -687,7 +902,8 @@ static bool present_quad(float x0, float x1, float y0, float y1, const DevTextur
+ }
+ 
+ // Two copies in local memory, used in turn: the RSX may still read the one the last present drew.
+-#define OVERLAY_BYTES (512u * 256u * 4u)
++// Up to a 960x544 picture (Dusklight's full-screen debug overlay); Melee's menu is 400x272.
++#define OVERLAY_BYTES (960u * 544u * 4u)
+ static void* overlay_mem[2];
+ static u32 overlay_off[2], overlay_serial;
+ static int overlay_cur;
+@@ -704,7 +920,7 @@ static void present_overlay(const DevOverlay* o)
+         return;
+     }
+     size = (u32) o->w * o->h * 4;
+-    if (size > OVERLAY_BYTES || o->w % 16 != 0 || o->w * scale > disp_w || o->h * scale > disp_h) {
++    if (size > OVERLAY_BYTES || o->w % 16 != 0 || (!o->fullscreen && (o->w * scale > disp_w || o->h * scale > disp_h))) {
+         return;
+     }
+     if (overlay_mem[0] == NULL) {
+@@ -728,14 +944,30 @@ static void present_overlay(const DevOverlay* o)
+     t.height = o->h;
+     t.levels = 1;
+     t.wrap_s = t.wrap_t = DEV_WRAP_CLAMP;
++    dev_blend(true, DEV_SRC_ALPHA, DEV_ONE_MINUS_SRC_ALPHA, DEV_EQ_ADD);
++    if (o->fullscreen) {
++        // Whole multiples (1080p over 540 lines) stay sharp; other sizes filter.
++        bool whole = disp_h % o->h == 0 && disp_w % o->w == 0;
++
++        t.min_filter = t.mag_filter = whole ? DEV_FILTER_NEAREST : DEV_FILTER_LINEAR;
++        present_quad(0.0f, (float) disp_w, 0.0f, (float) disp_h, &t);
++        dev_blend(false, GCM_ONE, GCM_ZERO, GCM_FUNC_ADD);
++        return;
++    }
+     t.min_filter = t.mag_filter = DEV_FILTER_NEAREST;
+     x0 = (disp_w - o->w * scale) / 2;
+     y0 = (disp_h - o->h * scale) / 2;
+-    dev_blend(true, DEV_SRC_ALPHA, DEV_ONE_MINUS_SRC_ALPHA, DEV_EQ_ADD);
+     present_quad((float) x0, (float) (x0 + o->w * scale), (float) y0, (float) (y0 + o->h * scale), &t);
+     dev_blend(false, GCM_ONE, GCM_ZERO, GCM_FUNC_ADD);
+ }
+ 
++static void (*volatile capture_cb)(const uint32_t* pixels, uint32_t w, uint32_t h, uint32_t pitch);
++
++void dev_request_capture(void (*cb)(const uint32_t* pixels, uint32_t w, uint32_t h, uint32_t pitch))
++{
++    __atomic_store_n(&capture_cb, cb, __ATOMIC_RELEASE);
++}
++
+ void dev_present(u32 src_offset, u32 src_pitch, u32 w, u32 h, bool wide, const DevOverlay* overlay)
+ {
+     float tv_aspect = disp_aspect == VIDEO_ASPECT_16_9 ? 16.0f / 9.0f : 4.0f / 3.0f;
+@@ -751,6 +983,19 @@ void dev_present(u32 src_offset, u32 src_pitch, u32 w, u32 h, bool wide, const D
+     uint64_t t0;
+     int i;
+ 
++    if (output_req != 0) {
++        apply_output();
++        // The picture keeps the TV's shape: only the size changed.
++        iw = aspect <= tv_aspect ? (float) disp_w * aspect / tv_aspect : (float) disp_w;
++        ih = aspect <= tv_aspect ? (float) disp_h : (float) disp_h * tv_aspect / aspect;
++        left = (float) (u32) (((float) disp_w - iw) / 2.0f);
++        top = (float) (u32) (((float) disp_h - ih) / 2.0f);
++        scale[0] = disp_w * 0.5f;
++        scale[1] = disp_h * -0.5f;
++        offset[0] = disp_w * 0.5f;
++        offset[1] = disp_h * 0.5f;
++        b = disp_next;
++    }
+     // Three buffers: wait only while two flips are still pending.
+     ps3_diag.gp_wait = 2;
+     t0 = ps3_prof_now();
+@@ -787,6 +1032,19 @@ void dev_present(u32 src_offset, u32 src_pitch, u32 w, u32 h, bool wide, const D
+     if (!present_quad(left, (float) disp_w - left, top, (float) disp_h - top, &t)) {
+         return;
+     }
++    // A screenshot takes the picture as shown, before the overlay goes over it.
++    {
++        void (*cb)(const uint32_t*, uint32_t, uint32_t, uint32_t) =
++            __atomic_exchange_n(&capture_cb, NULL, __ATOMIC_ACQ_REL);
++
++        if (cb != NULL) {
++            u32 x0 = (u32) left, y0 = (u32) top;
++
++            dev_finish();
++            cb((const uint32_t*) ((const u8*) disp_mem[b] + y0 * disp_pitch + x0 * 4), disp_w - 2 * x0,
++               disp_h - 2 * y0, disp_pitch);
++        }
++    }
+     present_overlay(overlay);
+     // No gcmSetWaitFlip: it would hold the GX draws until the vblank. A buffer with a flip pending is not drawn.
+     gcmSetFlip(ctx, (u8) b);
+diff --git a/ps3/gx/tevgen.c b/ps3/gx/tevgen.c
+index 9b227d6..5073be2 100644
+--- a/ps3/gx/tevgen.c
++++ b/ps3/gx/tevgen.c
+@@ -176,6 +176,13 @@ static Operand alpha_in(const TevConfig* cfg, const TevStage* st, int sel)
+ }
+ 
+ // Loads the colour operand into dst.xyz and the alpha operand into dst.w, in one MOV when they can share it.
++// A source TEV's 8-bit operands need no clamp for: a constant (already 0..1) or the stage's texel (a fetch of an
++// 8-bit texture). Without the saturate, the MOV can be propagated into its readers (fpgen.c).
++static bool in_range(const FpSrc* s)
++{
++    return s->type == FS_CONST || (s->type == FS_TEMP && s->index == RT_TEX);
++}
++
+ static void load_operand(FpProg* p, int dst, Operand c, Operand a, bool sat)
+ {
+     FpSrc z = fp_t(0, NULL);
+@@ -185,11 +192,11 @@ static void load_operand(FpProg* p, int dst, Operand c, Operand a, bool sat)
+         fp_op(p, FOP_MOV, dst, 0xF, false, fp_c(k, NULL), z, z);
+         return;
+     }
+-    if (!c.is_const && !a.is_const && c.s.type == a.s.type && c.s.index == a.s.index) {
++    if (!c.is_const && !a.is_const && c.s.type == a.s.type && c.s.index == a.s.index && c.s.neg == a.s.neg) {
+         FpSrc s = c.s;
+ 
+         s.swz[3] = a.s.swz[3];
+-        fp_op(p, FOP_MOV, dst, 0xF, sat, s, z, z);
++        fp_op(p, FOP_MOV, dst, 0xF, sat && !in_range(&s), s, z, z);
+         return;
+     }
+     if (c.is_const) {
+diff --git a/ps3/os/prof.h b/ps3/os/prof.h
+index 7fc68a7..af12535 100644
+--- a/ps3/os/prof.h
++++ b/ps3/os/prof.h
+@@ -24,6 +24,14 @@ enum {
+     PROF_MAIN_RENDER, // main thread in the GObj render pass
+     PROF_MAIN_XFB,   // main thread in the XFB copy, with its wait for a free XFB
+     PROF_MAIN_PAD,   // main thread asleep in the pad-queue wait: ahead of the pad alarm
++    PROF_MAIN_COPY,  // main thread waits for the GP to make an EFB/XFB copy (gp_wait_copy)
++    // Dusklight (Twilight Princess) main-loop phases, from the port's own code.
++    PROF_MAIN_VBLANK, // main thread waits for a vblank (VIWaitForRetrace)
++    PROF_MAIN_PACE,   // main thread asleep in a frame limiter (main loop deadline, JFWDisplay tick)
++    PROF_MAIN_GAME,   // fapGm_Execute: logic and painting
++    PROF_MAIN_PAINT,  // the painter inside fapGm_Execute (cAPIGph_Painter)
++    PROF_MAIN_AUDIO,  // mDoAud_Execute on the main thread
++    PROF_AUDIO_MIX,   // the audio feeder thread running the DSP mixer callback
+     PROF_COUNT
+ };
+ 
+@@ -60,6 +68,9 @@ typedef struct Ps3Prof {
+     volatile uint32_t dat_parses;
+     volatile uint32_t motion_hits, motion_misses, motion_uncached;
+     volatile uint32_t motion_entries, motion_bytes;
++    // RSX time per frame from its first draw to its present done (rsxdev_cell.c time stamps), ns.
++    volatile uint64_t rsx_ns, rsx_max_ns;
++    volatile uint32_t rsx_frames;
+ } Ps3Prof;
+ 
+ extern Ps3Prof ps3_prof;

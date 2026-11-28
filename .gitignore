@@ -1,0 +1,18 @@
+# upstream sources fetched by tools/setup.sh
+/dusklight/
+/.ps3-sdk/
+# build output
+/build-ps3*/
+*.pkg
+*.self
+*.elf
+EBOOT.BIN
+log.txt
+*.raw
+# game data: NEVER commit
+*.rvz
+*.iso
+*.gcm
+*.ciso
+*.gcz
+*.wbfs
