@@ -33,7 +33,8 @@ Built on [Dusklight](https://github.com/TwilitRealm/dusklight) (the PC port of t
 - Debug menu (**SELECT**), grouped into Display, Audio, Capture, Warp and System: frame rate,
   V-sync, internal/output resolution, FPS counter, screenshots, warp, restart, safe exit to the XMB
 - **L3** takes a screenshot (to USB `/dev_usb000/screenshots` and the game folder)
-- Its own XMB icon, and a clean exit back to the XMB
+- The XMB icon is the official Twilight Princess logo, built from your own disc image on first
+  launch (no game art is shipped), and the game exits cleanly back to the XMB
 
 ### New since v0.1.0
 
@@ -49,8 +50,6 @@ Built on [Dusklight](https://github.com/TwilitRealm/dusklight) (the PC port of t
 
 - **First wolf transformation:** two players reported a crash or black screen the first time
   Link turns into a wolf. We have not reproduced it yet; a save from just before it would help.
-- Dungeon minimaps show a dark square behind the map, and in Hyrule Field the minimap sits a
-  little too far right.
 - A few spots still dip below 60 at 1080p: Upper Zora's River (~54 fps), some Faron Woods views,
   parts of Hyrule Field.
 - Only the **USA GameCube** version (GZ2E01) has been tested.
