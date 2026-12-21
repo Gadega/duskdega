@@ -84,11 +84,10 @@ static int widescreen = 1;
 
 void gx_rsx_set_efb_scale(float sx, float sy);
 
-// Twilight Princess draws a 608x448 frame. The EFB is rendered at 1280x720 for that frame:
-// the full 16:9 output when the picture is anamorphic widescreen, 960x720 when it is 4:3.
+// Twilight Princess draws a 608x448 frame. The EFB is rendered at the internal resolution for that frame:
+// the full 16:9 width when the picture is anamorphic widescreen, 4:3 otherwise.
 #define PS3_GAME_FRAME_W 608.0f
 #define PS3_GAME_FRAME_H 448.0f
-#define PS3_OUTPUT_H 720.0f
 
 // Dusklight lays the picture out anamorphically at 16:9 inside the 608x448 EFB.
 static const uint32_t* volatile overlay_pixels;
@@ -144,8 +143,12 @@ void ps3_gx_set_widescreen(int wide)
     widescreen = wide;
 }
 
-// Internal resolution: the EFB is drawn this many lines tall (448 is the GameCube's own).
-static uint32_t render_height = (uint32_t) PS3_OUTPUT_H;
+// Internal resolution: the EFB is drawn this many lines tall (448 is the GameCube's own). The game starts at 1080
+// (with 60 fps, the port's standard); ps3_gx_start lowers it to what the TV shows when that is less.
+static uint32_t render_height = 1080;
+uint32_t dev_output_height(void);
+bool dev_output_available(uint32_t height);
+void dev_request_output(uint32_t height);
 
 void gx_rsx_request_efb_scale(float sx, float sy);
 const char* ps3_menu_settings(void);
@@ -203,6 +206,18 @@ int ps3_gx_start(void* arena, uint32_t size)
     }
     if (!gx_rsx_init()) {
         return 0;
+    }
+    {
+        // The port's standard is 1080p out as well: a TV that takes 1080 is switched to it at the first present
+        // (as the menu's Output row does), whatever the XMB is set to. A TV that does not keeps the XMB's mode and
+        // the inside follows it: 720 lines for a 720p TV, the GameCube's 448 for an SD one.
+        const uint32_t out = dev_output_height();
+
+        if (out != 0 && out < 1080 && dev_output_available(1080)) {
+            dev_request_output(1080);
+        } else if (out != 0 && out < render_height) {
+            ps3_gx_set_render_height(out >= 720 ? 720 : 448);
+        }
     }
     gx_rsx_set_screen(describe_screen);
     gp_init(gx_rsx_backend(), 1024 * 1024);

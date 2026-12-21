@@ -24,6 +24,8 @@ Built on [Dusklight](https://github.com/TwilitRealm/dusklight) (the PC port of t
   builds a second, in-between picture for every frame, which the RSX renders at full
   resolution. On our replay benchmark (22 places across the game) about **99.8%** of pictures
   are on time.
+- **Starts at 60 fps with 1080p internal and output resolution** (a TV that can't show 1080p
+  keeps its own mode, and the internal resolution follows it)
 - Frame rate modes: 30, 60 and uncapped (with V-sync off, up to ~80–90 fps at 720p)
 - Internal resolution 448p / 720p / 1080p and output resolution, switchable while playing
 - Rendering on the RSX: textures, TEV, bloom, screen copies, heat haze and other indirect

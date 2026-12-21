@@ -81,7 +81,7 @@ enum FrameMode { Fps30 = 0, Fps60 = 1, FpsUncapped = 2, Fps10 = 3 };
 constexpr int FrameOrder[] = {Fps30, Fps60, FpsUncapped};
 constexpr int FrameOrderCount = 3;
 constexpr const char* FrameModeNames[] = {"30 fps", "60 fps", "Uncapped", "10 fps (test)"};
-std::atomic<int> frameMode{Fps30};
+std::atomic<int> frameMode{Fps60}; // the port's standard: 60 fps (twin frames) from the first launch
 bool showFps = false;
 // Interpolated modes run at plain 30 fps while a scene changes, and for a moment after: a stage change made while
 // interpolating left the game running behind a black screen (two warps on hardware, 2026-11-26).
