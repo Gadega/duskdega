@@ -17,24 +17,43 @@ Built on [Dusklight](https://github.com/TwilitRealm/dusklight) (the PC port of t
 
 ---
 
-## What works (as of the first beta)
+## What works (v0.2.0 beta)
 
 - Boots the **full game** from your own disc image on a real PS3 (also runs in RPCS3)
-- **Gameplay renders on the RSX**: textures, TEV, bloom, EFB copies, menu map and minimap
-- **~29–30 fps in Ordon**, ~24–26 fps in Hyrule Field (720p internal), menus at 30
+- **60 fps at native 1080p** in nearly every place we test: the game runs at 30 Hz and an SPU
+  builds a second, in-between picture for every frame, which the RSX renders at full
+  resolution. On our replay benchmark (22 places across the game) about **99.8%** of pictures
+  are on time.
+- Frame rate modes: 30, 60 and uncapped (with V-sync off, up to ~80–90 fps at 720p)
+- Internal resolution 448p / 720p / 1080p and output resolution, switchable while playing
+- Rendering on the RSX: textures, TEV, bloom, screen copies, heat haze and other indirect
+  effects, grass, menu map and minimap
+- Heavy work moved to the SPUs: in-between pictures, culling, grass vertex lighting, audio mixing
 - Sound through cellAudio, DualShock 3 input, memory card saves
-- A debug menu (**SELECT**): frame rate (30 / 60 / uncapped, experimental), internal
-  resolution (448p / 720p / 1080p), output resolution, FPS counter, screenshots, warp,
-  safe exit to the XMB
+- Debug menu (**SELECT**), grouped into Display, Audio, Capture, Warp and System: frame rate,
+  V-sync, internal/output resolution, FPS counter, screenshots, warp, restart, safe exit to the XMB
 - **L3** takes a screenshot (to USB `/dev_usb000/screenshots` and the game folder)
+- Its own XMB icon, and a clean exit back to the XMB
+
+### New since v0.1.0
+
+- 60 fps at 1080p (was ~30 fps at 720p), uncapped mode, V-sync option
+- Grass is visible (it was missing in v0.1.0)
+- Fixed: exit to XMB black screen, void-out freeze near the Hyrule Field bridge, black floating
+  shape over the gorge bridge, sky flicker, shadow flicker, twilight pond ghosting
+- Fixed: the Goron Mines' heat haze doubling Link and streaking the edges at 60 fps
+- Fixed: the minimap's dark border was drawn in steps instead of a soft fade
+- Palace of Twilight went from 28 fps to 60
 
 ## Known problems
 
-- 60 fps and uncapped modes use Dusklight's frame interpolation and are **experimental**.
-  Warping while in them has black-screened before.
-- Hyrule Field and other big areas don't hold 30 fps yet.
+- **First wolf transformation:** two players reported a crash or black screen the first time
+  Link turns into a wolf. We have not reproduced it yet; a save from just before it would help.
+- Dungeon minimaps show a dark square behind the map, and in Hyrule Field the minimap sits a
+  little too far right.
+- A few spots still dip below 60 at 1080p: Upper Zora's River (~54 fps), some Faron Woods views,
+  parts of Hyrule Field.
 - Only the **USA GameCube** version (GZ2E01) has been tested.
-- The XMB still shows the title as "Dusklight" in this build.
 - Anything not listed above: assume it may be broken. Logs help (see below).
 
 ---
@@ -51,7 +70,7 @@ or a USB stick).
    /dev_hdd0/game/DUSK00001/USRDIR/
    ```
    (`/dev_hdd0/game/DUSK00001/` works too). The first image found there is used.
-4. Launch **Dusklight** from the XMB (Game column).
+4. Launch **Duskdega** from the XMB (Game column).
 
 If no disc image is found, the game shows an error message instead of booting.
 
@@ -90,32 +109,6 @@ else.
 
 For quick iteration on a console you don't need to reinstall the pkg: just FTP the new
 `EBOOT.BIN` over `/dev_hdd0/game/DUSK00001/USRDIR/EBOOT.BIN`.
-
----
-
-## Duskdega vs. DuskOnPS3: a completely unbiased comparison 🙃
-
-Another Twilight Princess PS3 project, [DuskOnPS3](https://github.com/DeLuca92/DuskOnPS3),
-showed up on GitHub. Competition is healthy, so here's a totally neutral side-by-side,
-based on **their own README and progress log as of 2026-11-28**:
-
-| | Duskdega | DuskOnPS3 |
-| --- | --- | --- |
-| Playable build | **Yes, it's in Releases.** You're reading the README of it. | "**There is no playable build yet.**" (their words, not ours) |
-| Link | Has textures. Wears green. | A "flat cream silhouette". Very artistic, very minimalist. |
-| The ground | Exists, with grass on it | "Invisible" in game, which makes walking an act of faith |
-| Menu text | Letters | "Wrong symbols". Hylian, probably. Immersive. |
-| Frame rate | **Measured on hardware**: ~30 fps Ordon, 24–26 Hyrule Field | "~40 fps **by eye**" on the title screen. Hard to argue with eyes. |
-| Performance work | Display-list caching (~2× fps), fragment program optimizer (−15% GPU time), EFB tiling, ZCull, lazy texture cache flush, automatic per-stage GPU benchmark | Milestone 4, "⏳" |
-| Bloom | Fixed (the top-left corner bug is dead) | "Blown-out bright areas". Very twilight, very realm. |
-| Maps | Menu map and minimap both drawn | Still working out why the ground is cream |
-| Debug tools | In-game menu: fps/res switching, warp, screenshots, A/B toggles, profiler heartbeat | Hold SELECT and press buttons, then dump raw frames over FTP. Character-building. |
-
-Okay, the sarcasm ends here. Porting this game to the Cell is hard, and anyone trying deserves
-respect. We're both building on the same foundation (melee-ps3), so if you're working on
-DuskOnPS3 and want to compare notes, open an issue. A good place to start: Aurora's
-`GXCallDisplayList` copies display lists into the FIFO, so melee-ps3's display-list cache
-never runs. That single fix roughly doubled our frame rate.
 
 ---
 

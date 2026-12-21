@@ -21,11 +21,38 @@ bool playerLoaded();
 bool gameMenuOpen();
 // A stage change is asked for or its transition (fade, overlap) is running.
 bool sceneChanging();
+bool loadingCovered(); // once per tick
 // The audio mixer's reverb (A/B for its cost on the PPU).
 bool reverb();
 void setReverb(bool on);
 const char* currentStage();
 // dComIfGp_setNextStage: the change happens at the game's next scene step. Main thread.
 void go(const char* file, int point, int room, int layer);
+
+// One of the game's console commands (dusk/commands.cpp: tp, warp, spawn, camera, time, heal, list, ...). The
+// answer goes to the log as "con: ..." lines. Main thread.
+void console(const char* line);
+// One line on the state of a scene change, for a change that does not finish.
+void sceneDebug();
+// The room Link is in (-1 without a player).
+int currentRoom();
+
+// What a replayed run has to start from besides the scene itself. setStartState also restarts the random numbers.
+struct StartState {
+    float time;
+    unsigned short life, date;
+};
+StartState startState();
+void setStartState(const StartState& s);
+// Link's position (zeros without a player).
+void playerPosition(float out[3]);
+void logActors();
+void switchOn(int no, int room);
+void actorSwitchOn(int proc);
+void logWapMaterials();
+void softReset();
+// Lab: water and ground around the player (half: half the side, step: cell size, both in game units).
+void logWater(int half, int step);
+void logTitleTextures();
 
 } // namespace ps3::warp

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <memory>
@@ -13,6 +14,10 @@
 #include <dolphin/dvd.h>
 
 #include "reference_gx.h"
+
+#include <sys/thread.h>
+
+extern "C" volatile int ps3_opt_longframe; // game_profile.cpp
 
 namespace {
 struct OpenFile {
@@ -32,6 +37,7 @@ struct ReadRequest {
     s32 priority;
 };
 
+constexpr int BackgroundPriority = 1500;
 std::mutex discMutex;
 std::mutex ioMutex;
 std::condition_variable changed;
@@ -62,7 +68,28 @@ s32 transfer(const ReadRequest& request) {
     const auto& range = request.file->range;
     const auto count = std::min<u32>(request.length, range.size - request.offset);
     std::lock_guard lock(ioMutex);
+    // Unpacking takes tens of milliseconds and music comes in every 1.6 s: in the time the game leaves over. (Whoever
+    // waits for the data leaves its hardware thread.) 1001: the game's threads; higher numbers come later.
+    sys_ppu_thread_t self;
+    s32 usual = 0;
+    sysThreadGetId(&self);
+    const bool lowered = sysThreadGetPriority(self, &usual) == 0 && usual < BackgroundPriority &&
+                         sysThreadSetPriority(self, BackgroundPriority) == 0;
+    static bool told = false;
+    if (!told) {
+        told = true;
+        std::printf("Dusklight PS3: disc reads: thread priority %d -> %d%s\n", static_cast<int>(usual),
+                    BackgroundPriority, lowered ? "" : " (not set)");
+    }
+    const auto began = ps3_perf_now();
     const bool ok = disc.read(range, request.offset, {static_cast<u8*>(request.buffer), count});
+    if (lowered) {
+        sysThreadSetPriority(self, usual);
+    }
+    if (ps3_opt_longframe < 100) {
+        std::printf("lab: disc read: %u bytes at %u: %.1f ms\n", count, static_cast<unsigned>(request.offset),
+                    (ps3_perf_now() - began) / 79800.0);
+    }
     // New data at an old address (a scene change reloads models where others were): the GP's texture and display
     // list caches see the write and convert again.
     ps3_gx_mark_written(request.buffer, count);

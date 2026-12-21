@@ -81,7 +81,20 @@ const char* procName(int id) {
     return std::strncmp(n, "fpcNm_", 6) == 0 ? n + 6 : n;
 }
 
+// Zone names are __PRETTY_FUNCTION__ ("virtual void dGrass_packet_c::draw()"): the class and function are enough.
 const char* zoneName(const char* n) {
+    static char shortName[64];
+    const char* paren = std::strchr(n, '(');
+    if (paren != nullptr && paren != n && std::strstr(n, "::") != nullptr && std::strchr(n, ':') > n && n[std::strlen(n) - 1] == ')' && std::strncmp(n, "fpc", 3) != 0) {
+        const char* start = paren;
+        while (start > n && start[-1] != ' ') {
+            --start;
+        }
+        const size_t len = std::min<size_t>(paren - start, sizeof(shortName) - 1);
+        std::memcpy(shortName, start, len);
+        shortName[len] = 0;
+        n = shortName;
+    }
     if (std::strncmp(n, "dComIfGd_", 9) == 0) {
         return n + 9;
     }
@@ -89,12 +102,37 @@ const char* zoneName(const char* n) {
 }
 } // namespace
 
+extern "C" { extern volatile int ps3_opt_zones; }
 extern "C" void ps3_profile_set_main_thread(void) {
     mainThread = true;
 }
 
-extern "C" void ps3_proc_begin(short profname, int draw) {
+// Where the main thread is, for the stall report (ps3_gx_stall_report): the processes it is inside, outermost first,
+// each (kind << 16) | profile name, kind 0 runs, 1 draws, 2 is created, 3 is deleted.
+extern "C" {
+volatile int ps3_where[8];
+volatile int ps3_where_depth;
+volatile int ps3_where_step; // a finer mark inside one process (set where a hang is chased)
+}
+extern "C" void ps3_where_push(short profname, int kind) {
     if (!mainThread) {
+        return;
+    }
+    const int d = ps3_where_depth;
+    if (d < 8) {
+        ps3_where[d] = (kind << 16) | static_cast<unsigned short>(profname);
+    }
+    ps3_where_depth = d + 1;
+}
+extern "C" void ps3_where_pop(void) {
+    if (mainThread && ps3_where_depth > 0) {
+        ps3_where_depth = ps3_where_depth - 1;
+    }
+}
+
+extern "C" void ps3_proc_begin(short profname, int draw) {
+    ps3_where_push(profname, draw != 0);
+    if (!mainThread || !ps3_opt_zones) {
         return;
     }
     push({nullptr, profname, draw != 0, ps3_perf_now()});
@@ -104,13 +142,15 @@ extern "C" void ps3_proc_begin(short profname, int draw) {
 }
 
 extern "C" void ps3_proc_end(void) {
-    if (mainThread) {
+    ps3_where_pop();
+    if (mainThread && ps3_opt_zones) {
         pop();
     }
 }
 
+extern "C" { volatile int ps3_opt_zones = 0; } // lab: 1 times the zones and objects (up to 1 ms a frame where there are many particles)
 extern "C" int ps3_zone_enter(Ps3ZoneSite* site) {
-    if (!mainThread) {
+    if (!mainThread || !ps3_opt_zones) {
         return 0;
     }
     if (!site->linked) {
@@ -125,6 +165,76 @@ extern "C" int ps3_zone_enter(Ps3ZoneSite* site) {
 
 extern "C" void ps3_zone_leave(void) {
     pop();
+}
+
+// Once a turn of the main loop: what a frame of over 150 ms was spent on (opt zones 1).
+extern "C" void ps3_gp_frame_parts(char* out, unsigned size);
+extern "C" volatile int ps3_opt_longframe;
+volatile int ps3_opt_longframe = 150; // lab: names the parts of each frame longer than this many ms
+extern "C" void ps3_profile_long_frame(void) {
+    static uint64_t last = 0;
+    static uint64_t zoneWas[512], procWas[MaxProfiles];
+    const uint64_t now = ps3_perf_now();
+    const double ms = 1.0 / 79800.0;
+    const bool report = last != 0 && (now - last) * ms > ps3_opt_longframe;
+    char gp[300];
+    ps3_gp_frame_parts(gp, sizeof(gp));
+    const double least = ps3_opt_longframe < 100 ? 0.8 : 3.0;
+    // What each part takes in a frame, as a running mean: the report names the parts above theirs.
+    static float zoneMean[512], procMean[MaxProfiles];
+
+    if (!ps3_opt_zones) {
+        last = 0;
+        return;
+    }
+    int n = 0;
+    for (Ps3ZoneSite* s = sites; s != nullptr; s = s->next) {
+        ++n;
+    }
+    struct Part {
+        const char* name;
+        double ms, mean;
+    };
+    static Part parts[512 + MaxProfiles];
+    static char names[64][48];
+    int count = 0, k = n;
+    for (Ps3ZoneSite* s = sites; s != nullptr; s = s->next) {
+        --k; // the list grows at its head: the place from the tail stays
+        if (k < 512) {
+            const double took = s->ticks > zoneWas[k] ? (s->ticks - zoneWas[k]) * ms : 0.0;
+            if (report && took - zoneMean[k] > least && count < 64) {
+                std::snprintf(names[count], sizeof(names[0]), "%s", zoneName(s->name));
+                parts[count] = {names[count], took, zoneMean[k]};
+                ++count;
+            } else if (!report) {
+                zoneMean[k] += (static_cast<float>(took) - zoneMean[k]) * 0.1f;
+            }
+            zoneWas[k] = s->ticks;
+        }
+    }
+    for (int i = 0; i < MaxProfiles; ++i) {
+        const uint64_t t = costs[i].exec + costs[i].draw;
+        const double took = t > procWas[i] ? (t - procWas[i]) * ms : 0.0;
+        if (report && took - procMean[i] > least && count < 64) {
+            std::snprintf(names[count], sizeof(names[0]), "object %s", procName(i));
+            parts[count] = {names[count], took, procMean[i]};
+            ++count;
+        } else if (!report) {
+            procMean[i] += (static_cast<float>(took) - procMean[i]) * 0.1f;
+        }
+        procWas[i] = t;
+    }
+    if (report) {
+        std::sort(parts, parts + count, [](const Part& a, const Part& b) { return a.ms - a.mean > b.ms - b.mean; });
+        char line[700];
+        int len = std::snprintf(line, sizeof(line), "lab: long frame: %.0f ms:", (now - last) * ms);
+        for (int i = 0; i < count && i < 14 && len < static_cast<int>(sizeof(line)) - 70; ++i) {
+            len += std::snprintf(line + len, sizeof(line) - len, " %s %.1f (%.1f);", parts[i].name, parts[i].ms, parts[i].mean);
+        }
+        std::puts(line);
+        std::printf("lab: long frame: the GP's:%s\n", gp);
+    }
+    last = now;
 }
 
 // Prints and clears: the top processes (update + draw) and the top zones, in ms per frame.
@@ -145,7 +255,7 @@ extern "C" void ps3_game_profile_report(unsigned n, unsigned frames, unsigned lo
     std::sort(order, order + count, [](int a, int b) {
         return costs[a].exec + costs[a].draw > costs[b].exec + costs[b].draw;
     });
-    char line[1100];
+    char line[1300];
     int len = std::snprintf(line, sizeof(line),
                             "perf %u: game objects ms/frame (update+draw, %d types, %.1f total):", n, count, total);
     for (int k = 0; k < count && k < 14 && len < static_cast<int>(sizeof(line)) - 64; ++k) {
@@ -167,7 +277,7 @@ extern "C" void ps3_game_profile_report(unsigned n, unsigned frames, unsigned lo
     std::sort(sorted, sorted + nz, [](const Ps3ZoneSite* a, const Ps3ZoneSite* b) { return a->ticks > b->ticks; });
     len = std::snprintf(line, sizeof(line), "perf %u: code zones ms/frame (own time, %d zones, %.1f total):", n, nz,
                         zoneTotal);
-    for (int k = 0; k < nz && k < 20 && len < static_cast<int>(sizeof(line)) - 72; ++k) {
+    for (int k = 0; k < nz && k < 34 && len < static_cast<int>(sizeof(line)) - 80; ++k) {
         len += std::snprintf(line + len, sizeof(line) - len, " %s %.2f(x%u)", zoneName(sorted[k]->name),
                              sorted[k]->ticks * perFrame, sorted[k]->calls / frames);
     }
@@ -231,4 +341,36 @@ extern "C" const char* ps3_paint_stages_skipped(void) {
         }
     }
     return len ? line : "none";
+}
+
+// ---- RSX stages: names for the ids the renderer times (ps3/rsx_backend.c) -----------------------------------------
+extern "C" volatile int ps3_opt_gpuprof;
+extern "C" void GXPs3Stage(unsigned id);
+namespace {
+constexpr int MaxStages = 96;
+const char* stageNames[MaxStages] = {"(between stages)"};
+int stageCount = 1;
+} // namespace
+
+extern "C" void ps3_stage_mark(Ps3ZoneSite* site) {
+    if (!ps3_opt_gpuprof) {
+        return;
+    }
+    int id = 0;
+    if (site != nullptr) {
+        // By name: the same stage can have several sites.
+        for (id = 1; id < stageCount && std::strcmp(stageNames[id], site->name) != 0; ++id) {
+        }
+        if (id == stageCount) {
+            if (stageCount == MaxStages) {
+                return;
+            }
+            stageNames[stageCount++] = site->name;
+        }
+    }
+    GXPs3Stage(static_cast<unsigned>(id));
+}
+
+extern "C" const char* ps3_stage_name(int id) {
+    return id >= 0 && id < stageCount ? zoneName(stageNames[id]) : id == 100 ? "EFB->XFB copy" : id == 101 ? "present" : id == 98 ? "FLIP" : id == 97 ? "texture copies between stages" : "?";
 }

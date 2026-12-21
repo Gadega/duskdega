@@ -16,6 +16,9 @@
 #include "reference_gx.h"
 #include "JSystem/JKernel/JKRHeap.h"
 
+extern "C" volatile int ps3_opt_latesync;
+extern "C" volatile int ps3_opt_gxbatch;
+
 namespace {
 std::vector<std::uint8_t> storage;
 std::size_t submittedBytes = 0;
@@ -106,6 +109,12 @@ void publish() noexcept {
     ps3::gx::submitRecording();
 }
 
+void publish_list() noexcept {
+    if (detail::sBufferSize - submittedBytes >= static_cast<std::size_t>(ps3_opt_gxbatch)) {
+        ps3::gx::submitRecording();
+    }
+}
+
 DrawDoneCallback set_draw_done_callback(DrawDoneCallback callback) noexcept {
     const auto previous = drawDoneCallback;
     drawDoneCallback = callback;
@@ -118,7 +127,13 @@ void drain() {
 }
 
 void native_draw_done() {
-    drain();
+    // Late sync (lab A/B): the frame's commands are published and the GP renders them while the game runs its
+    // objects; the present at the next frame's start waits for the GP as it always did.
+    if (ps3_opt_latesync) {
+        publish();
+    } else {
+        drain();
+    }
     if (drawDoneCallback) {
         drawDoneCallback();
     }

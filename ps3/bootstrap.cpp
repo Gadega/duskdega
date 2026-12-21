@@ -15,6 +15,7 @@
 
 #include <aurora/aurora.h>
 #include "app_files.hpp"
+#include "lab.hpp"
 #include "aurora_gx_fifo.hpp"
 #include "reference_gx.h"
 #include "dusk/main.h"
@@ -42,6 +43,8 @@ static_assert(FrameCount >= 2);
 }
 
 extern "C" void ps3_profile_set_main_thread(void);
+extern "C" void ps3_report_memory(void);
+extern "C" void ps3_spujob_init(void);
 
 int main(int argc, char** argv) {
     ps3_profile_set_main_thread();
@@ -49,6 +52,8 @@ int main(int argc, char** argv) {
     PADInit();
 
     ps3::app::init(argc > 0 ? argv[0] : nullptr);
+    ps3::lab::init();
+    ps3_report_memory();
     {
         const std::string path = argc > 1 && argv[1] && argv[1][0] ? std::string(argv[1]) : ps3::app::findDiscImage();
         if (path.empty()) {
@@ -104,6 +109,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 #if DUSKLIGHT_PS3_RUN_GAME
+    ps3_spujob_init();
     std::puts("Dusklight PS3: entering the game");
     return ps3_game_main();
 #endif

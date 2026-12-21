@@ -225,7 +225,7 @@ index 0611778..58ae807 100644
  void GXSetCullMode(GXCullMode mode) {
    // Swap front/back to match hardware convention
 diff --git a/lib/dolphin/gx/GXDispList.cpp b/lib/dolphin/gx/GXDispList.cpp
-index 5bf9460..e939377 100644
+index 5bf9460..4c3bd99 100644
 --- a/lib/dolphin/gx/GXDispList.cpp
 +++ b/lib/dolphin/gx/GXDispList.cpp
 @@ -1,4 +1,9 @@
@@ -238,19 +238,22 @@ index 5bf9460..e939377 100644
  #include "__gx.h"
  
  #include "../../gx/fifo.hpp"
-@@ -7,6 +12,11 @@
+@@ -7,6 +12,14 @@
  
  static __GXData_struct sSavedGXData;
  
 +#if defined(AURORA_PPU_GX)
 +// PS3: the list's GX physical address, or 0 to copy it into the FIFO (unmapped memory, or the cache A/B off).
 +extern "C" u32 ps3_gx_call_list_address(const void* data, u32 size);
++// The same without the display list cache's A/B switch.
++extern "C" u32 ps3_gx_data_address_for_list(const void* data, u32 size);
++extern "C" void ps3_gp_wait_job(u32 seq);
 +#endif
 +
  extern "C" {
  void GXBeginDisplayList(void* list, u32 size) {
    CHECK(!aurora::gx::fifo::in_display_list(), "Display list began twice!");
-@@ -47,6 +57,9 @@ u32 GXEndDisplayList() {
+@@ -47,6 +60,9 @@ u32 GXEndDisplayList() {
  }
  
  void GXCallDisplayList(const void* data, u32 nbytes) {
@@ -260,7 +263,7 @@ index 5bf9460..e939377 100644
    // Flush any pending dirty state before calling
    if (__gx->dirtyState != 0) {
      __GXSetDirtyState();
-@@ -57,6 +70,20 @@ void GXCallDisplayList(const void* data, u32 nbytes) {
+@@ -57,9 +73,142 @@ void GXCallDisplayList(const void* data, u32 nbytes) {
      __GXSendFlushPrim();
    }
  
@@ -273,14 +276,137 @@ index 5bf9460..e939377 100644
 +      aurora::gx::fifo::write_u8(0x40);
 +      aurora::gx::fifo::write_u32(address);
 +      aurora::gx::fifo::write_u32(nbytes);
-+      aurora::gx::fifo::publish();
++      aurora::gx::fifo::publish_list();
 +      return;
 +    }
 +  }
 +#endif
    // Write display list contents to the FIFO
    aurora::gx::fifo::write_data(data, nbytes);
-   aurora::gx::fifo::publish();
+-  aurora::gx::fifo::publish();
++  aurora::gx::fifo::publish_list();
++}
++
++#if defined(AURORA_PPU_GX)
++// PS3: the painter's phase, in BP register 0x7F, which the GameCube does not have: it reaches the GP in order with
++// the draws. 0 normal, 1 the solid level, 2 the sky after it, 4 and 0x102 its clouds (ps3/rsx_backend.c).
++static u32 sPaintPhase;
++u32 GXPs3PaintPhaseNow(void) { return sPaintPhase; }
++void GXPs3PaintPhase(u32 phase) {
++  sPaintPhase = phase;
++  if (__gx->dirtyState != 0) {
++    __GXSetDirtyState();
++  }
++  if (*reinterpret_cast<u32*>(&__gx->vNum) != 0) {
++    __GXSendFlushPrim();
++  }
++  GX_WRITE_RAS_REG(0x7F000000u | phase);
++}
++
++// PS3: the camera of this frame, opcode 0x7A, for the twin frames (ps3/rsx_backend.c gx_rsx_view).
++void GXPs3View(const f32 view[3][4]) {
++  if (__gx->dirtyState != 0) {
++    __GXSetDirtyState();
++  }
++  if (*reinterpret_cast<u32*>(&__gx->vNum) != 0) {
++    __GXSendFlushPrim();
++  }
++  GX_WRITE_U8(0x7A);
++  for (int r = 0; r < 3; ++r) {
++    for (int c = 0; c < 4; ++c) {
++      GX_WRITE_F32(view[r][c]);
++    }
++  }
++}
++
++// PS3: opcode 0x79, hints for the renderer (ps3/rsx_backend.c gx_rsx_mark): 1 and 2 drawing into the scratch picture
++// from here and back, 3 and 4 around draws that come out the same in both frames of a twin pair.
++void GXPs3Mark(u32 mark) {
++  if (__gx->dirtyState != 0) {
++    __GXSetDirtyState();
++  }
++  if (*reinterpret_cast<u32*>(&__gx->vNum) != 0) {
++    __GXSendFlushPrim();
++  }
++  GX_WRITE_U8(0x79);
++  GX_WRITE_U32(mark);
++}
++
++// PS3: which object the draws that follow belong to (any number that stays the same from frame to frame, 0 none), in
++// BP register 0x7C: the twin frames match it with the last frame.
++void GXPs3Object(u32 id) {
++  if (__gx->dirtyState != 0) {
++    __GXSetDirtyState();
++  }
++  if (*reinterpret_cast<u32*>(&__gx->vNum) != 0) {
++    __GXSendFlushPrim();
++  }
++  GX_WRITE_RAS_REG(0x7C000000u | (id & 0xFFFFFFu));
++}
++
++// PS3: the painter stage (an id, 0 none) in BP register 0x7E, for the RSX profiler.
++void GXPs3Stage(u32 id) {
++  if (__gx->dirtyState != 0) {
++    __GXSetDirtyState();
++  }
++  if (*reinterpret_cast<u32*>(&__gx->vNum) != 0) {
++    __GXSendFlushPrim();
++  }
++  GX_WRITE_RAS_REG(0x7E000000u | id);
++}
++
++// PS3: a display list written for this frame only (by an SPU job). The GP runs it from memory as commands and
++// keeps it out of the display list cache. The memory must stay as it is until the GP has drawn the frame.
++static bool sAfterJob;
++static u32 sAfterJobSeq;
++void GXCallDisplayListTransient(const void* data, u32 nbytes) {
++  if (nbytes == 0) {
++    return;
++  }
++  if (__gx->dirtyState != 0) {
++    __GXSetDirtyState();
++  }
++  if (*reinterpret_cast<u32*>(&__gx->vNum) != 0) {
++    __GXSendFlushPrim();
++  }
++  if (const u32 address = ps3_gx_data_address_for_list(data, nbytes); address != 0 && !aurora::gx::fifo::in_display_list()) {
++    if (sAfterJob) {
++      aurora::gx::fifo::write_u8(0x78);
++      aurora::gx::fifo::write_u32(sAfterJobSeq);
++    }
++    aurora::gx::fifo::write_u8(0x40);
++    aurora::gx::fifo::write_u32(address);
++    aurora::gx::fifo::write_u32(nbytes | 0x80000000u);
++    aurora::gx::fifo::publish_list();
++    return;
++  }
++  if (sAfterJob) {
++    ps3_gp_wait_job(sAfterJobSeq);
++  }
++  aurora::gx::fifo::write_data(data, nbytes);
++  aurora::gx::fifo::publish_list();
++}
++
++// Position and normal matrices job seq on SPUQ_MTX writes, one behind the other, for the slots with a bit set.
++// 0 when they cannot go this way (a display list is being recorded).
++int GXPs3CanLoadMatrices() { return !aurora::gx::fifo::in_display_list(); }
++void GXPs3LoadMatrices(const void* matrices, u32 slots, u32 seq) {
++  aurora::gx::fifo::write_u8(0x77);
++  aurora::gx::fifo::write_u32(seq);
++  aurora::gx::fifo::write_u32(static_cast<u32>(reinterpret_cast<uintptr_t>(matrices)));
++  aurora::gx::fifo::write_u16(static_cast<u16>(slots));
++}
++
++// The same for a list an SPU job is still writing (its number on SPUQ_MAIN): the GP waits for it, the game does not.
++void GXCallDisplayListAfterJob(const void* data, u32 nbytes, u32 seq) {
++  sAfterJob = true;
++  sAfterJobSeq = seq;
++  GXCallDisplayListTransient(data, nbytes);
++  sAfterJob = false;
+ }
++#endif
+ 
+ }
 diff --git a/lib/dolphin/gx/GXExtra.cpp b/lib/dolphin/gx/GXExtra.cpp
 index a508d2a..dece15e 100644
 --- a/lib/dolphin/gx/GXExtra.cpp
@@ -692,7 +818,7 @@ index 04f97f5..4619408 100644
  }
  }
 diff --git a/lib/dolphin/gx/GXTransform.cpp b/lib/dolphin/gx/GXTransform.cpp
-index f443204..79a7a5e 100644
+index f443204..f47ae7a 100644
 --- a/lib/dolphin/gx/GXTransform.cpp
 +++ b/lib/dolphin/gx/GXTransform.cpp
 @@ -1,4 +1,10 @@
@@ -715,7 +841,55 @@ index f443204..79a7a5e 100644
    const f32 projVec[] = {
        static_cast<f32>(type == GX_ORTHOGRAPHIC),
        mtx[0][0],
-@@ -140,13 +146,21 @@ void GXSetViewportJitter(float left, float top, float width, float height, float
+@@ -53,10 +59,22 @@ void GXSetProjectionv(const f32* ptr) {
+   __gx->bpSent = 0;
+ }
+ 
++#if defined(AURORA_PPU_GX)
++// PS3: J3D's own matrix loaders (J3DGD.cpp). 0 when the caller must write the values one by one.
++int GXPs3LoadXf(u32 reg, const void* values, u32 bytes) {
++  return aurora::gx::fifo::write_xf_load(reg, values, bytes);
++}
++#endif
++
+ void GXLoadPosMtxImm(const void* mtx_, u32 id) {
+   CHECK(id >= GX_PNMTX0 && id <= GX_PNMTX9, "invalid pn mtx {}", static_cast<int>(id));
+   const auto* mtx = reinterpret_cast<const f32*>(mtx_);
+ 
++#if defined(AURORA_PPU_GX)
++  if (aurora::gx::fifo::write_xf_load((id * 4) | 0xB0000, mtx, 48)) {
++    return;
++  }
++#endif
+   GX_WRITE_U8(0x10);
+   GX_WRITE_U32((id * 4) | 0xB0000);
+   for (int i = 0; i < 12; i++) {
+@@ -76,6 +94,12 @@ void GXLoadNrmMtxImm(const void* mtx_, u32 id) {
+   CHECK(id >= GX_PNMTX0 && id <= GX_PNMTX9, "invalid pn mtx {}", static_cast<int>(id));
+   const auto* mtx = reinterpret_cast<const f32*>(mtx_);
+ 
++#if defined(AURORA_PPU_GX)
++  const f32 rows[9] = {mtx[0], mtx[1], mtx[2], mtx[4], mtx[5], mtx[6], mtx[8], mtx[9], mtx[10]};
++  if (aurora::gx::fifo::write_xf_load((id * 3 + 0x400) | 0x80000, rows, 36)) {
++    return;
++  }
++#endif
+   GX_WRITE_U8(0x10);
+   GX_WRITE_U32((id * 3 + 0x400) | 0x80000);
+   // Write 3x3 from 3x4 matrix (skip translation column)
+@@ -111,6 +135,11 @@ void GXLoadTexMtxImm(const void* mtx_, u32 id, GXTexMtxType type) {
+   u32 count = (type == GX_MTX2x4) ? 8 : 12;
+   u32 reg = addr | ((count - 1) << 16);
+ 
++#if defined(AURORA_PPU_GX)
++  if (aurora::gx::fifo::write_xf_load(reg, mtx_, count * 4)) {
++    return;
++  }
++#endif
+   GX_WRITE_U8(0x10);
+   GX_WRITE_U32(reg);
+ 
+@@ -140,13 +169,21 @@ void GXSetViewportJitter(float left, float top, float width, float height, float
  
    sx = width / 2.0f;
    sy = -height / 2.0f;
@@ -740,7 +914,7 @@ index f443204..79a7a5e 100644
    __gx->vpTop = top;
    __gx->vpWd = width;
 diff --git a/lib/dolphin/gx/GXVert.cpp b/lib/dolphin/gx/GXVert.cpp
-index 789ed14..56d25c4 100644
+index 789ed14..c052500 100644
 --- a/lib/dolphin/gx/GXVert.cpp
 +++ b/lib/dolphin/gx/GXVert.cpp
 @@ -1,6 +1,24 @@
@@ -834,6 +1008,324 @@ index 789ed14..56d25c4 100644
        }
      }
      sInBegin = false;
+@@ -148,6 +190,122 @@ void GXPosition2s8(s8 x, s8 y) {
+ 
+ void GXPosition1x16(u16 idx) { GX_WRITE_U16(idx); }
+ 
++#if defined(AURORA_PPU_GX)
++// PS3: count indices already in GX byte order, as that many GXPosition1x16 write them.
++void GXPs3Indices(const void* indices, u32 count) {
++  if (aurora::gx::fifo::ps3_opt_wholeload != 0) {
++    aurora::gx::fifo::write_data(indices, count * 2);
++    return;
++  }
++  const u16* p = static_cast<const u16*>(indices);
++  for (u32 i = 0; i < count; i++) {
++    GXPosition1x16(p[i]);
++  }
++}
++
++// PS3: vertices written whole by their maker (the particles): room for them, then their size.
++u8* GXPs3VertexRoom(u32 bytes) {
++  namespace d = aurora::gx::fifo::detail;
++  return d::sInDisplayList || bytes > d::sBufferCapacity - d::sBufferSize ? nullptr : d::sBufferData + d::sBufferSize;
++}
++void GXPs3VertexDone(u32 bytes) { aurora::gx::fifo::detail::sBufferSize += bytes; }
++
++// PS3: commands kept from an earlier frame (the minimap's rooms, d_map_path.cpp): where the recorded commands stand,
++// taking back what was written since then (nothing is published in between), writing them again, and the GX state.
++u32 GXPs3FifoMark() { return aurora::gx::fifo::get_buffer_size(); }
++const void* GXPs3FifoAt(u32 mark) { return aurora::gx::fifo::detail::sBufferData + mark; }
++void GXPs3FifoRewind(u32 mark) { aurora::gx::fifo::detail::sBufferSize = mark; }
++void GXPs3FifoWrite(const void* data, u32 bytes) { aurora::gx::fifo::write_data(data, bytes); }
++void* GXPs3State(u32* size) {
++  *size = sizeof(*__gx);
++  return __gx;
++}
++
++// A function that only writes commands and GX state, always the same ones for the same state before: J3DSys::reinitGX,
++// 350 registers one by one, 26 times a frame. Its commands and the state behind it are kept for each state seen before
++// it. What it does not read (projection, viewport; the texture registers, which it writes first) is left out.
++volatile int ps3_opt_gxrepeat = 1; // lab: 0 runs it, 2 does both and compares
++u32 ps3_gx_repeat_stat[3];         // copied, run, wrong in the check
++void GXPs3Repeat(void (*fn)()) {
++  struct Entry {
++    __GXData_struct before, after;
++    u32 size = 0;
++    u8 bytes[3072];
++  };
++  constexpr int Entries = 24;
++  static Entry* entries = nullptr;
++  static __GXData_struct key;
++  static int last = 0, next = 0;
++  const auto stripped = [](__GXData_struct* k) {
++    std::memcpy(k, __gx, sizeof(*k));
++    k->vNum = k->bpSent = 0;
++    std::memset(k->tImage0, 0, sizeof(k->tImage0));
++    std::memset(k->tMode0, 0, sizeof(k->tMode0));
++    std::memset(k->projMtx, 0, sizeof(k->projMtx));
++    k->projType = 0;
++    k->vpLeft = k->vpTop = k->vpWd = k->vpHt = k->vpNearz = k->vpFarz = 0.0f;
++  };
++  // The state behind it, with what it does not touch as it is now.
++  const auto put = [](const __GXData_struct& after) {
++    __GXData_struct& g = *__gx;
++    const auto projType = g.projType;
++    f32 proj[6];
++    std::memcpy(proj, g.projMtx, sizeof(proj));
++    const f32 vp[6] = {g.vpLeft, g.vpTop, g.vpWd, g.vpHt, g.vpNearz, g.vpFarz};
++    std::memcpy(&g, &after, sizeof(g));
++    g.projType = projType;
++    std::memcpy(g.projMtx, proj, sizeof(proj));
++    g.vpLeft = vp[0], g.vpTop = vp[1], g.vpWd = vp[2], g.vpHt = vp[3], g.vpNearz = vp[4], g.vpFarz = vp[5];
++  };
++
++  if (ps3_opt_gxrepeat == 0 || sInBegin || aurora::gx::fifo::in_display_list()) {
++    fn();
++    return;
++  }
++  if (entries == nullptr) {
++    entries = new Entry[Entries];
++  }
++  stripped(&key);
++  const u32 mark = GXPs3FifoMark();
++  for (int i = 1; i <= Entries; i++) {
++    const int at = (last + i) % Entries;
++    const Entry& e = entries[at];
++    if (e.size == 0 || std::memcmp(&e.before, &key, sizeof(key)) != 0) {
++      continue;
++    }
++    last = at;
++    if (ps3_opt_gxrepeat == 2) {
++      const __GXData_struct now = *__gx;
++      put(e.after);
++      const __GXData_struct copied = *__gx;
++      *__gx = now;
++      fn();
++      const bool same = GXPs3FifoMark() - mark == e.size && std::memcmp(GXPs3FifoAt(mark), e.bytes, e.size) == 0 &&
++                        std::memcmp(__gx, &copied, sizeof(copied)) == 0;
++      ps3_gx_repeat_stat[same ? 0 : 2]++;
++      return;
++    }
++    aurora::gx::fifo::write_data(e.bytes, e.size);
++    put(e.after);
++    ps3_gx_repeat_stat[0]++;
++    return;
++  }
++  ps3_gx_repeat_stat[1]++;
++  fn();
++  const u32 size = GXPs3FifoMark() - mark;
++  Entry& e = entries[next];
++  if (size == 0 || size > sizeof(e.bytes)) {
++    return;
++  }
++  e.before = key;
++  e.after = *__gx;
++  e.size = size;
++  std::memcpy(e.bytes, GXPs3FifoAt(mark), size);
++  last = next;
++  next = (next + 1) % Entries;
++}
++#endif
++
+ void GXPosition1x8(u8 idx) { GX_WRITE_U8(idx); }
+ 
+ void GXNormal3f32(f32 x, f32 y, f32 z) {
+diff --git a/lib/dolphin/gx/__gx.h b/lib/dolphin/gx/__gx.h
+index 253fade..f05dd88 100644
+--- a/lib/dolphin/gx/__gx.h
++++ b/lib/dolphin/gx/__gx.h
+@@ -12,12 +12,17 @@
+ #define GX_WRITE_F32(f) aurora::gx::fifo::write_f32(static_cast<float>(f))
+ 
+ // XF register write: opcode 0x10, address in XF space (0x1000+addr), then value
++#if AURORA_RSX_GX
++#define GX_WRITE_XF_REG(addr, value)                                                                                   \
++  aurora::gx::fifo::write_u8_u32_u32(0x10, static_cast<uint32_t>(0x1000 + (addr)), static_cast<uint32_t>(value))
++#else
+ #define GX_WRITE_XF_REG(addr, value)                                                                                   \
+   do {                                                                                                                 \
+     GX_WRITE_U8(0x10);                                                                                                 \
+     GX_WRITE_U32(0x1000 + (addr));                                                                                     \
+     GX_WRITE_U32(value);                                                                                               \
+   } while (0)
++#endif
+ 
+ // XF register write for u32 data (no address header - used in bulk writes)
+ #define GX_WRITE_XF_REG_2(addr, value)                                                                                 \
+@@ -32,11 +37,15 @@
+   } while (0)
+ 
+ // BP (RAS) register write: opcode 0x61, then 32-bit value (upper 8 bits = reg ID)
++#if AURORA_RSX_GX
++#define GX_WRITE_RAS_REG(value) aurora::gx::fifo::write_u8_u32(0x61, static_cast<uint32_t>(value))
++#else
+ #define GX_WRITE_RAS_REG(value)                                                                                        \
+   do {                                                                                                                 \
+     GX_WRITE_U8(0x61);                                                                                                 \
+     GX_WRITE_U32(value);                                                                                               \
+   } while (0)
++#endif
+ 
+ // CP register write with base/stride tracking for indexed arrays
+ // GX_WRITE_SOME_REG2: CP array base address
+@@ -76,12 +85,17 @@
+     GX_WRITE_U16(cmd);           \
+   } while (0)
+ 
++#if AURORA_RSX_GX
++#define GX_WRITE_CP_REG(addr, value)                                                                                   \
++  aurora::gx::fifo::write_u8_u8_u32(GX_LOAD_CP_REG, static_cast<uint8_t>(addr), static_cast<uint32_t>(value))
++#else
+ #define GX_WRITE_CP_REG(addr, value)  \
+   do {                                \
+   GX_WRITE_U8(GX_LOAD_CP_REG);        \
+   GX_WRITE_U8(addr);                  \
+   GX_WRITE_U32(value);                \
+   } while (0)
++#endif
+ 
+ // Shadow register struct
+ struct __GXData_struct {
+diff --git a/lib/dolphin/mtx/mtx.c b/lib/dolphin/mtx/mtx.c
+index ba2796d..d9083f1 100644
+--- a/lib/dolphin/mtx/mtx.c
++++ b/lib/dolphin/mtx/mtx.c
+@@ -38,7 +38,134 @@ void C_MTXCopy(const Mtx src, Mtx dst) {
+   }
+ }
+ 
++#if defined(__ALTIVEC__) && defined(__PPU__)
++#include <altivec.h>
++#undef bool
++#undef vector
++#undef pixel
++
++// From and to any 4 byte boundary (the Cell's own pairs; vec_ste by words is slow here).
++static inline __vector float ppu_load_row(const f32* p) { return vec_or(vec_lvlx(0, p), vec_lvrx(16, p)); }
++
++static inline void ppu_load_rows(const f32* p, __vector float r[3]) {
++  r[0] = ppu_load_row(p);
++  r[1] = ppu_load_row(p + 4);
++  r[2] = ppu_load_row(p + 8);
++}
++
++static inline void ppu_store_row(__vector float v, f32* p) {
++  vec_stvlx(v, 0, p);
++  vec_stvrx(v, 16, p);
++}
++
++// (GCC sends vec_splat of a float variable through memory, at a load-hit-store each.)
++#define PPU_SPLAT(v, n) \
++  ({ \
++    __vector float splat_; \
++    __asm__("vspltw %0,%1," #n : "=v"(splat_) : "v"(v)); \
++    splat_; \
++  })
++
++static inline __vector float ppu_concat_row(__vector float a, const __vector float b[3], __vector unsigned int last) {
++  // As PPU_MTXConcatScalar rounds them: the last column adds up in another order.
++  const __vector float zero = (__vector float)vec_splat_u32(0);
++  const __vector float nzero = (__vector float)vec_sl(vec_splat_u32(-1), vec_splat_u32(-1));
++  const __vector float a2 = PPU_SPLAT(a, 2);
++  const __vector float u = vec_madd(PPU_SPLAT(a, 0), b[0], vec_madd(PPU_SPLAT(a, 1), b[1], nzero));
++
++  return vec_sel(vec_add(u, vec_madd(a2, b[2], zero)), vec_add(vec_madd(a2, b[2], u), PPU_SPLAT(a, 3)), last);
++}
++
++static void PPU_MTXConcat(const Mtx a, const Mtx b, Mtx ab) {
++  __vector float ra[3], rb[3];
++  const __vector unsigned int last =
++      vec_sld((__vector unsigned int)vec_splat_u32(0), (__vector unsigned int)vec_splat_u32(-1), 4);
++
++  ppu_load_rows(&a[0][0], ra);
++  ppu_load_rows(&b[0][0], rb);
++  const __vector float m0 = ppu_concat_row(ra[0], rb, last);
++  const __vector float m1 = ppu_concat_row(ra[1], rb, last);
++  const __vector float m2 = ppu_concat_row(ra[2], rb, last);
++  ppu_store_row(m0, &ab[0][0]);
++  ppu_store_row(m1, &ab[1][0]);
++  ppu_store_row(m2, &ab[2][0]);
++}
++
++// J3DMtxBuffer::calcWeightEnvelopeMtx: the sum of (anm[idx] * inv[idx]) * weight over n joints.
++void ps3_mtx_envelope(const Mtx* anm, const Mtx* inv, const u16* idx, const f32* weights, u32 n, Mtx out) {
++  const __vector unsigned int last =
++      vec_sld((__vector unsigned int)vec_splat_u32(0), (__vector unsigned int)vec_splat_u32(-1), 4);
++  __vector float s0 = (__vector float)vec_splat_u32(0), s1 = s0, s2 = s0;
++  u32 i;
++
++  for (i = 0; i < n; i++) {
++    __vector float ra[3], rb[3];
++    const __vector float w1 = vec_lvlx(0, weights + i);
++    const __vector float w = PPU_SPLAT(w1, 0);
++
++    ppu_load_rows(&anm[idx[i]][0][0], ra);
++    ppu_load_rows(&inv[idx[i]][0][0], rb);
++    s0 = vec_madd(ppu_concat_row(ra[0], rb, last), w, s0);
++    s1 = vec_madd(ppu_concat_row(ra[1], rb, last), w, s1);
++    s2 = vec_madd(ppu_concat_row(ra[2], rb, last), w, s2);
++  }
++  ppu_store_row(s0, &out[0][0]);
++  ppu_store_row(s1, &out[1][0]);
++  ppu_store_row(s2, &out[2][0]);
++}
++
++// lab: 0 multiplies one number at a time, 2 also checks the animation both ways
++volatile int ps3_opt_mtxvec = 1;
++u32 ps3_anm_check[4]; // envelopes, wrong, keys, wrong
++static void PPU_MTXConcatScalar(const Mtx a, const Mtx b, Mtx ab);
++
++void C_MTXConcat(const Mtx a, const Mtx b, Mtx ab) {
++  if (ps3_opt_mtxvec) {
++    PPU_MTXConcat(a, b, ab);
++  } else {
++    PPU_MTXConcatScalar(a, b, ab);
++  }
++}
++
++// Lab: both ways over random matrices: how many differ in any bit, and the timebase ticks of each.
++u32 ps3_mtx_selftest(u32 n, u32 ticks[2]) {
++  static Mtx m[67], o[2];
++  u32 i, j, seed = 1, wrong = 0;
++  for (i = 0; i < 67 * 12; i++) {
++    seed = seed * 1664525u + 1013904223u;
++    (&m[0][0][0])[i] = (f32)((s32)seed >> 8) * (1.0f / 65536.0f) * ((seed & 3) == 0 ? 0.001f : 1.0f);
++  }
++  for (i = 0; i < n; i++) {
++    PPU_MTXConcat(m[i % 67], m[(i * 7 + 1) % 67], o[0]);
++    PPU_MTXConcatScalar(m[i % 67], m[(i * 7 + 1) % 67], o[1]);
++    for (j = 0; j < 12; j++) {
++      if (((const u32*)o[0])[j] != ((const u32*)o[1])[j]) {
++        wrong++;
++        break;
++      }
++    }
++  }
++  for (j = 0; j < 2; j++) {
++    unsigned long long t0, t1;
++    __asm__ volatile("mftb %0" : "=r"(t0));
++    for (i = 0; i < n; i++) {
++      if (j == 0) {
++        PPU_MTXConcat(m[i % 67], m[(i * 7 + 1) % 67], o[0]);
++      } else {
++        PPU_MTXConcatScalar(m[i % 67], m[(i * 7 + 1) % 67], o[1]);
++      }
++      __asm__ volatile("" ::: "memory");
++    }
++    __asm__ volatile("mftb %0" : "=r"(t1));
++    ticks[j] = (u32)(t1 - t0);
++  }
++  return wrong;
++}
++
++static void PPU_MTXConcatScalar(const Mtx a, const Mtx b, Mtx ab) {
++#else
+ void C_MTXConcat(const Mtx a, const Mtx b, Mtx ab) {
++#endif
+   Mtx mTmp;
+   MtxPtr m;
+ 
 diff --git a/lib/dolphin/os/OSAddress.cpp b/lib/dolphin/os/OSAddress.cpp
 index 8ca1b4a..003cf6d 100644
 --- a/lib/dolphin/os/OSAddress.cpp
@@ -1214,7 +1706,7 @@ index bcaba60..aad35cc 100644
  }
  
 diff --git a/lib/gx/fifo.hpp b/lib/gx/fifo.hpp
-index 0d6a5d8..52fa86d 100644
+index 0d6a5d8..d58d182 100644
 --- a/lib/gx/fifo.hpp
 +++ b/lib/gx/fifo.hpp
 @@ -1,7 +1,12 @@
@@ -1286,7 +1778,7 @@ index 0d6a5d8..52fa86d 100644
            detail::sBufferData[detail::sBufferSize++] = val;
            return;
          }
-@@ -65,25 +91,30 @@ inline void write_u8(const uint8_t val) {
+@@ -65,25 +91,103 @@ inline void write_u8(const uint8_t val) {
    else if (detail::sDlWritePos < detail::sDlSize) {
      detail::sDlBuffer[detail::sDlWritePos++] = val;
    }
@@ -1309,6 +1801,79 @@ index 0d6a5d8..52fa86d 100644
    write_data(&out, sizeof(out));
  }
  
++#if AURORA_RSX_GX
++// PS3: a command written whole, its bytes stored one by one and the size updated once. write_u8 then write_u32 kept
++// the size in memory between them and passed the value through the stack: the PPU stalled on reading back what it had
++// just stored (load-hit-store) two or three times per register write. Same bytes; the old way when recording a display
++// list or near the end of the buffer.
++inline void write_u8_u32(const uint8_t op, const uint32_t val) {
++  if (!detail::sInDisplayList)
++    [[likely]] {
++      const uint32_t at = detail::sBufferSize;
++      if (detail::sBufferCapacity - at >= 5)
++        [[likely]] {
++          uint8_t* const p = detail::sBufferData + at;
++          p[0] = op;
++          p[1] = static_cast<uint8_t>(val >> 24);
++          p[2] = static_cast<uint8_t>(val >> 16);
++          p[3] = static_cast<uint8_t>(val >> 8);
++          p[4] = static_cast<uint8_t>(val);
++          detail::sBufferSize = at + 5;
++          return;
++        }
++    }
++  write_u8(op);
++  write_u32(val);
++}
++
++inline void write_u8_u8_u32(const uint8_t op, const uint8_t a, const uint32_t val) {
++  if (!detail::sInDisplayList)
++    [[likely]] {
++      const uint32_t at = detail::sBufferSize;
++      if (detail::sBufferCapacity - at >= 6)
++        [[likely]] {
++          uint8_t* const p = detail::sBufferData + at;
++          p[0] = op;
++          p[1] = a;
++          p[2] = static_cast<uint8_t>(val >> 24);
++          p[3] = static_cast<uint8_t>(val >> 16);
++          p[4] = static_cast<uint8_t>(val >> 8);
++          p[5] = static_cast<uint8_t>(val);
++          detail::sBufferSize = at + 6;
++          return;
++        }
++    }
++  write_u8(op);
++  write_u8(a);
++  write_u32(val);
++}
++
++inline void write_u8_u32_u32(const uint8_t op, const uint32_t v0, const uint32_t v1) {
++  if (!detail::sInDisplayList)
++    [[likely]] {
++      const uint32_t at = detail::sBufferSize;
++      if (detail::sBufferCapacity - at >= 9)
++        [[likely]] {
++          uint8_t* const p = detail::sBufferData + at;
++          p[0] = op;
++          p[1] = static_cast<uint8_t>(v0 >> 24);
++          p[2] = static_cast<uint8_t>(v0 >> 16);
++          p[3] = static_cast<uint8_t>(v0 >> 8);
++          p[4] = static_cast<uint8_t>(v0);
++          p[5] = static_cast<uint8_t>(v1 >> 24);
++          p[6] = static_cast<uint8_t>(v1 >> 16);
++          p[7] = static_cast<uint8_t>(v1 >> 8);
++          p[8] = static_cast<uint8_t>(v1);
++          detail::sBufferSize = at + 9;
++          return;
++        }
++    }
++  write_u8(op);
++  write_u32(v0);
++  write_u32(v1);
++}
++#endif
++
  inline void write_u64(const uint64_t val) {
 -  const auto out = bswap(val);
 +  const auto out = detail::fifo_big_endian(val);
@@ -1321,7 +1886,7 @@ index 0d6a5d8..52fa86d 100644
    write_data(&out, sizeof(out));
  }
  
-@@ -92,6 +123,11 @@ void patch_u32(uint32_t offset, uint32_t val);
+@@ -92,9 +196,33 @@ void patch_u32(uint32_t offset, uint32_t val);
  
  // Marks a complete draw and publishes when the configured draw batch is full.
  void finish_draw() noexcept;
@@ -1333,6 +1898,28 @@ index 0d6a5d8..52fa86d 100644
  
  // Makes commands written so far available to the FIFO processor.
  void publish() noexcept;
++#if defined(AURORA_PPU_GX)
++// PS3: after a display list call. Publishes only once enough is waiting: each publish costs two memory barriers and,
++// when the GP thread has caught up, a kernel wake-up, for a handful of bytes.
++void publish_list() noexcept;
++extern "C" volatile int ps3_opt_wholeload;
++
++// Writes a command's opcode, register word and count floats at once. False when it must go value by value.
++inline bool write_xf_load(const uint32_t reg, const void* values, const uint32_t bytes) {
++  if (detail::sInDisplayList || ps3_opt_wholeload == 0 || bytes + 5 > detail::sBufferCapacity - detail::sBufferSize) {
++    return false;
++  }
++  uint8_t* out = detail::sBufferData + detail::sBufferSize;
++  out[0] = 0x10;
++  std::memcpy(out + 1, &reg, 4);
++  std::memcpy(out + 5, values, bytes);
++  detail::sBufferSize += bytes + 5;
++  return true;
++}
++#endif
+ 
+ using DrawDoneCallback = void (*)();
+ DrawDoneCallback set_draw_done_callback(DrawDoneCallback callback) noexcept;
 diff --git a/lib/gx/gx.hpp b/lib/gx/gx.hpp
 index 9e85609..ee816ba 100644
 --- a/lib/gx/gx.hpp

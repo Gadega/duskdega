@@ -92,11 +92,18 @@ if(EXISTS "${MELEE_PS3_SOURCE_DIR}/ps3/gx/backend.c")
         OSSleepThread=ps3_gx_sleep_thread
         OSWakeupThread=ps3_gx_wake_thread)
     target_compile_options(ps3_reference_gx PRIVATE -fno-strict-aliasing)
+    # Every vertex job of the SPU is also converted on the PPU and compared ("vx check:" log lines). Slow: to verify
+    # a change of the vertex program on the console, never to ship.
+    option(DUSKLIGHT_PS3_SPU_CHECK "Compare the vertex SPU's output with the PPU's" OFF)
+    if(DUSKLIGHT_PS3_SPU_CHECK)
+        target_compile_definitions(ps3_reference_gx PRIVATE GX_SPU_CHECK=1)
+    endif()
     set_source_files_properties("${MELEE_PS3_SOURCE_DIR}/ps3/gx/vxjob_cell.c"
         PROPERTIES COMPILE_DEFINITIONS vx_spu_elf=vx_spu_bin)
     ps3_add_spu_image(ps3_reference_gx NAME vx_spu
         SOURCES "${MELEE_PS3_SOURCE_DIR}/ps3/gx/vxspu.c"
                 "${MELEE_PS3_SOURCE_DIR}/ps3/gx/vxspu_cell.c"
+                "${CMAKE_CURRENT_SOURCE_DIR}/spu/fastmem.c"
         LIBS sputhread)
 else()
     message(FATAL_ERROR "Set MELEE_PS3_SOURCE_DIR to the PS3 GX renderer checkout")
@@ -208,14 +215,56 @@ target_include_directories(ps3_rvz PRIVATE "${AURORA_SOURCE_DIR}/include")
 target_link_libraries(ps3_rvz PRIVATE libzstd_static)
 
 # Game-side helpers the PS3 front end calls (warp): built with the game's headers and flags.
-add_library(ps3_warp_bridge STATIC warp_bridge.cpp game_profile.cpp)
+add_library(ps3_warp_bridge STATIC warp_bridge.cpp game_profile.cpp xmb_icon.cpp png_write.cpp)
 target_link_libraries(ps3_warp_bridge PRIVATE dusklight_ps3_compile_options)
 target_compile_definitions(ps3_warp_bridge PRIVATE AVOID_UB=1 MTX_USE_PS=1 PARTIAL_DEBUG=1 TARGET_PC=1 VERSION=0
     WIDESCREEN_SUPPORT=1)
 set_target_properties(ps3_warp_bridge PROPERTIES EXCLUDE_FROM_ALL TRUE)
 
+# The job SPU (ps3/spujob.h): work moved off the PPU's two hardware threads. In a library of its own: the embedded
+# SPU image must not be the first thing in the executable's .rodata, where the entry descriptor belongs (the game
+# did not start at all with it there).
+add_library(ps3_spujob STATIC EXCLUDE_FROM_ALL spujob.c)
+ps3_add_spu_image(ps3_spujob NAME job_spu
+    SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/spu/job_main.c"
+            "${CMAKE_CURRENT_SOURCE_DIR}/spu/job_grass.c"
+            "${CMAKE_CURRENT_SOURCE_DIR}/spu/job_ptcl.c"
+            "${CMAKE_CURRENT_SOURCE_DIR}/spu/job_mtx.c"
+            "${CMAKE_CURRENT_SOURCE_DIR}/spu/fastmem.c"
+    LIBS sputhread)
+# The triangle culling's SPU: a big list's corners fill most of its local store.
+set(PS3_CULL_MAIN "${CMAKE_CURRENT_BINARY_DIR}/cull_main.c")
+file(WRITE "${PS3_CULL_MAIN}" "#define CULL_SPU 1\n#include \"${CMAKE_CURRENT_SOURCE_DIR}/spu/job_main.c\"\n")
+ps3_add_spu_image(ps3_spujob NAME cull_spu
+    SOURCES "${PS3_CULL_MAIN}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/spu/job_cull.c"
+            "${CMAKE_CURRENT_SOURCE_DIR}/spu/fastmem.c"
+    LIBS sputhread)
+# The twin frames' SPU (ps3/twin.h), with the same main loop and a local store of its own.
+set(PS3_TWIN_MAIN "${CMAKE_CURRENT_BINARY_DIR}/twin_main.c")
+file(WRITE "${PS3_TWIN_MAIN}" "#define TWIN_SPU 1\n#include \"${CMAKE_CURRENT_SOURCE_DIR}/spu/job_main.c\"\n")
+ps3_add_spu_image(ps3_spujob NAME twin_spu
+    SOURCES "${PS3_TWIN_MAIN}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/spu/twin.c"
+            "${CMAKE_CURRENT_SOURCE_DIR}/spu/fastmem.c"
+    LIBS sputhread)
+# The audio mixer's SPU: most of its local store is the reverb's delay lines.
+set(PS3_AUDIO_MAIN "${CMAKE_CURRENT_BINARY_DIR}/audio_main.c")
+file(WRITE "${PS3_AUDIO_MAIN}" "#define AUDIO_SPU 1\n#include \"${CMAKE_CURRENT_SOURCE_DIR}/spu/job_main.c\"\n")
+ps3_add_spu_image(ps3_spujob NAME audio_spu
+    SOURCES "${PS3_AUDIO_MAIN}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/spu/job_audio.c"
+            "${CMAKE_CURRENT_SOURCE_DIR}/spu/fastmem.c"
+    LIBS sputhread m)
+# The images follow their headers too, shared with the PPU side.
+foreach(object job_spu/job_main job_spu/job_grass job_spu/job_ptcl cull_spu/cull_main cull_spu/job_cull job_spu/job_mtx audio_spu/audio_main audio_spu/job_audio twin_spu/twin_main twin_spu/twin)
+    add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/spu/${object}.c.o" APPEND DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/spujob.h" "${CMAKE_CURRENT_SOURCE_DIR}/twin.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/spu/job_spu.h" "${CMAKE_CURRENT_SOURCE_DIR}/spu/job_main.c")
+endforeach()
+
 add_executable(dusklight_ps3_bootstrap
-    bootstrap.cpp app_files.cpp debug_menu.cpp log_tee.c rsx_display.cpp aurora_gx_fifo.cpp gx_display_copy.cpp
+    bootstrap.cpp app_files.cpp debug_menu.cpp replay.cpp lab.cpp lab_link.c log_tee.c rsx_display.cpp aurora_gx_fifo.cpp gx_display_copy.cpp
     os_platform.cpp pad.cpp vi.cpp gx_extra.cpp memcard.cpp
     "${CMAKE_CURRENT_SOURCE_DIR}/../dusklight/src/dusk/OSContext.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../dusklight/src/dusk/OSMessage.cpp"
@@ -261,7 +310,7 @@ target_compile_features(dusklight_ps3_bootstrap PRIVATE cxx_std_20)
 target_link_libraries(dusklight_ps3_bootstrap PRIVATE
     "-Wl,--start-group" dusklight_ps3_engine JSystem_JFramework JSystem_JKernel JSystem_JUtility JSystem_JSupport JSystem_JGadget JSystem_J2DGraph
     dusklight_ps3_game ps3_warp_bridge ${JSYSTEM_LIBRARIES} aurora_ps3_mtx ps3_rvz "-Wl,--end-group"
-    ps3_reference_gx gcm_cmd gcm_sys rsx sysutil sysutil_stub fs_stub audio_stub sysmodule io lv2 m)
+    ps3_reference_gx ps3_spujob gcm_cmd gcm_sys rsx sysutil sysutil_stub fs_stub audio_stub net sysmodule io lv2 m)
 target_link_options(dusklight_ps3_bootstrap PRIVATE "-Wl,--gc-sections" "-Wl,--undefined=vx_start" "-Wl,--undefined=_Z6main01v")
 set_target_properties(dusklight_ps3_bootstrap PROPERTIES EXCLUDE_FROM_ALL TRUE)
 set_source_files_properties(memcard.cpp PROPERTIES COMPILE_DEFINITIONS TARGET_PC=1)
@@ -269,6 +318,6 @@ ps3_add_self(dusklight_ps3_bootstrap)
 # Installable package: /dev_hdd0/game/DUSK00001. The title id must match ps3/app_files.hpp and the
 # save directory prefix in ps3/memcard.cpp.
 ps3_add_pkg(dusklight_ps3_bootstrap
-    TITLE "Dusklight"
+    TITLE "Duskdega"
     CONTENTID "UP0001-DUSK00001_00-DUSKLIGHTPS30000")
 set_target_properties(dusklight_ps3_bootstrap_pkg PROPERTIES EXCLUDE_FROM_ALL TRUE)

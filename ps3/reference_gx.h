@@ -12,6 +12,7 @@ uint32_t ps3_gx_cached_to_physical(void* address);
 uint32_t ps3_gx_data_address(const void* address, size_t size);
 void ps3_gx_submit(const void* commands, size_t size);
 void ps3_gx_present(void* framebuffer);
+void ps3_gx_present_queued(void* framebuffer);
 void ps3_gx_wait(void);
 // Presents the EFB stretched to 16:9 (anamorphic widescreen) instead of 4:3.
 void ps3_gx_set_widescreen(int wide);
@@ -26,6 +27,13 @@ int gx_rsx_scaled_copies(void);
 // Fragment program register compaction (A/B): a change rebuilds the programs.
 void gx_rsx_set_fp_compaction(int on);
 int gx_rsx_fp_compaction(void);
+void gx_rsx_set_fp_simple(int on);
+void gx_rsx_set_ind_fast(int on);
+void gx_rsx_copy_trace(int n);
+int gx_rsx_fp_simple(void);
+void gx_rsx_set_fp_half(int mode);
+void gx_rsx_set_tex_dxt(int on);
+void gx_rsx_set_fog_vertex(int on);
 // The EFB colour and depth buffers in tiled RSX memory (A/B): a change makes them again at the next present.
 void gx_rsx_set_efb_tiling(int on);
 int gx_rsx_efb_tiling(void);
@@ -34,6 +42,14 @@ void gx_rsx_set_swizzle_all(int on);
 int gx_rsx_swizzle_all(void);
 // ZCull and the texture cache flush (rsxdev_cell.c): A/B toggles, effective at the next draw.
 void dev_set_zcull(int on);
+void dev_set_vsync(int on);
+int dev_vsync(void);
+// Flip pacing: the next flip waits until dev_pace_release(slot); the RSX reports the slots it got to.
+void dev_pace_flip(uint32_t slot);
+void dev_pace_release(uint32_t slot);
+uint32_t dev_pace_arrived(void);
+uint32_t dev_pace_passed(void);
+void dev_pace_init(uint32_t slot);
 int dev_zcull(void);
 void dev_set_tex_flush_always(int on);
 int dev_tex_flush_always(void);

@@ -19,6 +19,7 @@
 // Frame profiler (ps3/reference_gx.c); 5 is PS3_PERF_MIX.
 extern "C" unsigned long long ps3_perf_now(void);
 extern "C" void ps3_perf_add(int phase, unsigned long long start);
+extern "C" volatile int ps3_opt_mixer; // lab A/B: 0 plays silence instead of running the mixer
 
 namespace {
 constexpr int Channels = 2;
@@ -63,7 +64,7 @@ void feed(SDL_AudioStream* stream) {
             continue;
         }
         bool haveBlock = false;
-        if (!stream->paused.load(std::memory_order_acquire) && stream->callback) {
+        if (!stream->paused.load(std::memory_order_acquire) && stream->callback && ps3_opt_mixer) {
             for (int attempts = 0; attempts < 8; ++attempts) {
                 {
                     std::lock_guard lock(stream->mutex);

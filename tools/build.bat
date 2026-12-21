@@ -12,7 +12,7 @@ set "PS3DEV=%PS3DK%"
 set "PATH=%PS3DK%\bin;%PS3DK%\ppu\bin;%PS3DK%\spu\bin;%PATH%"
 
 if not exist build-ps3-rsx\build.ninja (
-    cmake -S ps3 -B build-ps3-rsx -G Ninja -DCMAKE_BUILD_TYPE=Release ^
+    cmake -S ps3 -B build-ps3-rsx -G Ninja -DCMAKE_BUILD_TYPE=Release -DDUSKLIGHT_BOOTSTRAP_FRAMES=1800 ^
         "-DCMAKE_TOOLCHAIN_FILE=%PS3DK%/cmake/ps3-ppu-toolchain.cmake" || exit /b 1
 )
 cmake --build build-ps3-rsx --target dusklight_ps3_bootstrap dusklight_ps3_bootstrap_pkg --parallel || exit /b 1

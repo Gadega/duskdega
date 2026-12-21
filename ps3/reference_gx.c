@@ -11,6 +11,7 @@
 #include "gx/gp.h"
 #include "gx/rsxdev.h"
 #include "gx_pipe.h"
+#include "os/diag.h"
 #include "os/intr.h"
 #include "os/mem.h"
 #include "os/prof.h"
@@ -117,6 +118,11 @@ int ps3_gx_call_lists(void)
     return call_lists;
 }
 
+uint32_t ps3_gx_data_address_for_list(const void* data, uint32_t size)
+{
+    return ps3_gx_data_address(data, size);
+}
+
 uint32_t ps3_gx_call_list_address(const void* data, uint32_t size)
 {
     return call_lists ? ps3_gx_data_address(data, size) : 0;
@@ -144,6 +150,19 @@ static uint32_t render_height = (uint32_t) PS3_OUTPUT_H;
 void gx_rsx_request_efb_scale(float sx, float sy);
 const char* ps3_menu_settings(void);
 void ps3_game_profile_report(unsigned n, unsigned frames, unsigned long long ticks_per_ms);
+void ps3_mixer_profile_report(unsigned n, unsigned long long ticks_per_ms, unsigned long long span);
+extern uint64_t ps3_vtx_ticks[4];
+extern uint32_t ps3_phase_count[5], ps3_cull_draws, ps3_cull_resets;
+void ps3_spujob_cull_stats(uint32_t* in, uint32_t* kept);
+extern uint32_t ps3_twin_count[8], ps3_twin_stat[8], ps3_twin_part[4], ps3_map_stat[6], ps3_map_bytes, ps3_gx_repeat_stat[3];
+extern uint64_t ps3_stage_ns[102], ps3_stage_pixels[102];
+extern uint32_t ps3_stage_frames;
+const char* ps3_stage_name(int id);
+extern uint32_t ps3_vtx_verts[4], ps3_vtx_count[4], ps3_vtx_stale, ps3_vtx_stale_verts;
+void ps3_spujob_stats(int q, uint32_t* busy_us, uint32_t* jobs, uint32_t* errors);
+void ps3_report_memory_free(unsigned n);
+extern uint32_t ps3_gp_publishes, ps3_gp_wakes;
+extern unsigned ps3_interp_recorded, ps3_interp_blends, ps3_interp_wrong;
 
 static void efb_scale_for(uint32_t height, float* sx, float* sy)
 {
@@ -218,6 +237,22 @@ void ps3_gx_submit(const void* commands, size_t size)
     __GXPipeFlush();
 }
 
+// In order with the drawing commands: the main thread goes on to the game's logic while the GP works, as on the
+// GameCube. 0: wait for the GP here (A/B).
+volatile int ps3_opt_presentq = 1;
+
+void ps3_gx_present_queued(void* framebuffer)
+{
+    uint32_t address = ps3_gx_data_address(framebuffer, 1);
+    unsigned char command[5] = { 0x7B, address >> 24, address >> 16, address >> 8, address };
+
+    if (!ps3_opt_presentq) {
+        ps3_gx_present(framebuffer);
+        return;
+    }
+    ps3_gx_submit(command, sizeof(command));
+}
+
 void ps3_gx_present(void* framebuffer)
 {
     gp_fifo_sync();
@@ -254,7 +289,103 @@ int ps3_gx_report(void)
 
 void ps3_gx_stop(void)
 {
+    extern void dev_shutdown(void);
+
     gp_stop();
+    dev_shutdown();
+}
+
+// lab: the GP thread's time since the last call, in the parts ps3_prof has, as text.
+void ps3_gp_frame_parts(char* out, unsigned size)
+{
+    static uint64_t was[PROF_COUNT];
+    static const struct { int id; const char* name; } parts[] = {
+        { PROF_GP_IDLE, "idle" }, { PROF_GP_RSX, "RSX" }, { PROF_GP_FLIP, "flip" }, { PROF_DRAW, "draws" },
+        { PROF_DRAW_VTX, "vtx" }, { PROF_DRAW_TEX, "tex" }, { PROF_DRAW_TEV, "tev" }, { PROF_COPY, "copies" },
+        { PROF_PRESENT, "present" } };
+    unsigned i, len = 0;
+
+    out[0] = 0;
+    for (i = 0; i < sizeof(parts) / sizeof(parts[0]) && len < size - 20; i++) {
+        const uint64_t v = ps3_prof.ticks[parts[i].id];
+
+        len += (unsigned) snprintf(out + len, size - len, " %s %.1f", parts[i].name, (double) (v - was[parts[i].id]) / 79800.0);
+        was[parts[i].id] = v;
+    }
+    {
+        extern uint64_t ps3_twin_wait[4];
+        extern volatile uint32_t dev_shown[5];
+        uint32_t dev_flips_queued(void), dev_flips_done(void), VIGetRetraceCount(void);
+        static uint64_t w[4];
+        static uint32_t q, r;
+        const uint32_t nq = dev_flips_queued(), nr = VIGetRetraceCount();
+
+        if (len < size - 100) {
+            len += (unsigned) snprintf(out + len, size - len, "; waits: buffer %.1f flips %.1f stream %.1f; +%u pictures, +%u retraces, %u flips pending",
+                                       (double) (ps3_twin_wait[0] - w[0]) / 79800.0, (double) (ps3_twin_wait[2] - w[2]) / 79800.0,
+                                       (double) (ps3_twin_wait[3] - w[3]) / 79800.0, nq - q, nr - r, nq - dev_flips_done());
+        }
+        for (i = 0; i < 4; i++) {
+            w[i] = ps3_twin_wait[i];
+        }
+        q = nq;
+        r = nr;
+    }
+}
+
+// ---- Timeline ----------------------------------------------------------------------------------------------------
+#define TL_MARKS 256
+static struct {
+    unsigned long long t;
+    const char* what;
+    char who;
+} tl[TL_MARKS];
+static unsigned tl_n;
+
+void ps3_tl_at(char who, const char* what, unsigned long long t)
+{
+    unsigned i = __atomic_fetch_add(&tl_n, 1, __ATOMIC_RELAXED) % TL_MARKS;
+
+    tl[i].t = t;
+    tl[i].who = who;
+    tl[i].what = what;
+}
+
+void ps3_tl(char who, const char* what)
+{
+    ps3_tl_at(who, what, ps3_prof_now());
+}
+
+// The marks of the last two whole ticks, in the order of their time.
+static void tl_report(unsigned n)
+{
+    unsigned end = __atomic_load_n(&tl_n, __ATOMIC_RELAXED), begin = end > 200 ? end - 200 : 0, i, k, ticks = 0, len = 0;
+    static unsigned order[TL_MARKS];
+    static char line[1500];
+    unsigned count = 0;
+    unsigned long long t0 = 0;
+
+    for (i = end; i-- > begin && ticks < 3;) {
+        const unsigned m = i % TL_MARKS;
+
+        for (k = count; k > 0 && tl[order[k - 1]].t < tl[m].t; k--) {
+            order[k] = order[k - 1];
+        }
+        order[k] = m;
+        count++;
+        if (tl[m].who == 'M' && strcmp(tl[m].what, "tick") == 0) {
+            ticks++;
+        }
+    }
+    if (count == 0) {
+        return;
+    }
+    t0 = tl[order[count - 1]].t;
+    for (i = count; i-- > 0 && len < sizeof(line) - 60;) {
+        len += (unsigned) snprintf(line + len, sizeof(line) - len, " %c %s %.1f;", tl[order[i]].who, tl[order[i]].what,
+                                   (double) (tl[order[i]].t - t0) / 79800.0);
+    }
+    printf("perf %u: timeline (ms):%s\n", n, line);
 }
 
 // ---- Frame profiler -------------------------------------------------------------------------------------------
@@ -269,6 +400,35 @@ static const int perf_phase[] = {
     [PS3_PERF_AUDIO] = PROF_MAIN_AUDIO,
     [PS3_PERF_MIX] = PROF_AUDIO_MIX,
 };
+
+// GP thread: until a job on the job SPU has written the list that comes next.
+void ps3_spujob_wait(int q, uint32_t seq);
+int ps3_spujob_done(int q, uint32_t seq);
+static uint32_t gp_job_waits, gp_job_wait_ticks;
+void ps3_gp_wait_job(uint32_t seq)
+{
+    if (!ps3_spujob_done(0, seq)) {
+        const uint64_t t0 = ps3_perf_now();
+
+        ps3_spujob_wait(0, seq);
+        gp_job_waits++;
+        gp_job_wait_ticks += (uint32_t) (ps3_perf_now() - t0);
+    }
+}
+
+// The same for the matrices' SPU (SPUQ_MTX).
+static uint32_t gp_mtx_waits, gp_mtx_wait_ticks;
+uint32_t ps3_mtx_stat[4]; // J3DShapeMtx.cpp: matrices on the SPU, on the main thread, checked, wrong
+void ps3_gp_wait_mtx(uint32_t seq)
+{
+    if (!ps3_spujob_done(4, seq)) {
+        const uint64_t t0 = ps3_perf_now();
+
+        ps3_spujob_wait(4, seq);
+        gp_mtx_waits++;
+        gp_mtx_wait_ticks += (uint32_t) (ps3_perf_now() - t0);
+    }
+}
 
 uint64_t ps3_perf_now(void)
 {
@@ -347,6 +507,26 @@ void ps3_perf_heartbeat(void)
                (unsigned)(presents * 10000ull * tb_ms / span / 10), (unsigned)(presents * 10000ull * tb_ms / span % 10),
                (unsigned)(frames * 10000ull * tb_ms / span / 10), (unsigned)(frames * 10000ull * tb_ms / span % 10),
                (unsigned)(max / tb_ms));
+        {
+            extern volatile uint32_t dev_shown[5];
+            static uint32_t before[4];
+            uint32_t d[4];
+            int i;
+
+            for (i = 0; i < 4; i++) {
+                d[i] = dev_shown[i] - before[i];
+                before[i] += d[i];
+            }
+            printf("perf %u: pictures shown for 1 refresh: %u, 2: %u, 3: %u, more: %u; the longest %u\n", n, d[0], d[1], d[2],
+                   d[3], __atomic_exchange_n(&dev_shown[4], 0, __ATOMIC_RELAXED));
+            {
+                extern volatile uint32_t dev_segments[3];
+
+                printf("perf: command buffer: %u segments, %u had to wait, the longest change %u us\n",
+                       __atomic_exchange_n(&dev_segments[0], 0, __ATOMIC_RELAXED), __atomic_exchange_n(&dev_segments[1], 0, __ATOMIC_RELAXED),
+                       __atomic_exchange_n(&dev_segments[2], 0, __ATOMIC_RELAXED));
+            }
+        }
         printf("perf %u: main ms/frame: BUSY %u.%u = logic %u.%u + paint %u.%u + audio %u.%u + other; "
                "waiting: vblank %u.%u, limiter %u.%u, GX ring full %u.%u, EFB copy %u.%u\n", n,
                MS10(busy) / 10, MS10(busy) % 10, MS10(logic) / 10, MS10(logic) % 10,
@@ -359,6 +539,7 @@ void ps3_perf_heartbeat(void)
 #undef MS10
     }
     {
+        tl_report(n);
         // GP thread, per mille of wall time.
 #define PM(x) ((unsigned)((x) * 1000 / span))
         uint64_t idle = d[PROF_GP_IDLE] + d[PROF_GP_RSX] + d[PROF_GP_FLIP];
@@ -391,6 +572,19 @@ void ps3_perf_heartbeat(void)
                (ps3_prof.list_builds - last_builds) / f, (ps3_prof.list_runs - last_runs) / f,
                (ps3_prof.list_evictions - last_evictions) / f, call_lists ? "on" : "off (copied)");
         last_lists = gp.display_lists;
+        {
+            static uint32_t last_publishes, last_wakes;
+            printf("perf %u: GP hand-offs per frame: %u, of which %u woke it through the kernel\n", n,
+                   (ps3_gp_publishes - last_publishes) / f, (ps3_gp_wakes - last_wakes) / f);
+            if (ps3_interp_recorded) {
+                static unsigned last_blends;
+                printf("perf %u: interpolation: %u matrices recorded, %u blended per frame, %u wrong\n", n,
+                       ps3_interp_recorded, (ps3_interp_blends - last_blends) / f, ps3_interp_wrong);
+                last_blends = ps3_interp_blends;
+            }
+            last_publishes = ps3_gp_publishes;
+            last_wakes = ps3_gp_wakes;
+        }
         printf("perf %u: fragment programs: %u instructions -> %u after copy propagation; %u compacted (%u left as "
                "built), average %u.%u -> %u.%u registers\n", n, fp_stats_instr_before, fp_stats_instr_after,
                fp_stats_programs, fp_stats_skipped,
@@ -398,6 +592,151 @@ void ps3_perf_heartbeat(void)
                fp_stats_programs ? fp_stats_regs_before * 10 / fp_stats_programs % 10 : 0,
                fp_stats_programs ? fp_stats_regs_after * 10 / fp_stats_programs / 10 : 0,
                fp_stats_programs ? fp_stats_regs_after * 10 / fp_stats_programs % 10 : 0);
+        if (ps3_twin_count[0] + ps3_twin_count[1] + ps3_twin_count[2] + ps3_twin_count[3] + ps3_twin_count[4] +
+            ps3_twin_count[5] + ps3_twin_count[6] != 0) {
+            const uint32_t* c = ps3_twin_count;
+            uint32_t k = c[0] ? c[0] : 1, us, jobs, errs;
+
+            ps3_spujob_stats(3, &us, &jobs, &errs);
+            printf("perf %u: twin frames: %u doubled; not: %u first, %u not whole, %u broken, %u no buffer, %u SPU error, "
+                   "%u program lost; per frame: %u setups moved, %u with the camera, %u still, %u seeks, %u KB -> %u KB, "
+                   "SPU %u us, GP waited %u us\n", n, c[0], c[1], c[2], c[3], c[4], c[5], c[6], ps3_twin_stat[0] / k,
+                   ps3_twin_stat[1] / k, ps3_twin_stat[2] / k, ps3_twin_stat[3] / k, ps3_twin_stat[4] / k / 256,
+                   ps3_twin_stat[5] / k / 256, us / k, ps3_twin_stat[6] / k);
+            if (c[2] != 0) {
+                printf("perf %u: not whole: %u with too many setups, %u not the TV's shape, %u with nothing drawn, %u "
+                       "without a camera\n", n, ps3_twin_part[0], ps3_twin_part[1], ps3_twin_part[2], ps3_twin_part[3]);
+                memset(ps3_twin_part, 0, sizeof(ps3_twin_part));
+            }
+            {
+                // Each place in the backend that made the CPU wait inside a frame (rsxdev_cell.c note_break).
+                extern volatile uint32_t ps3_capture_breaks[8][2];
+                unsigned b;
+
+                for (b = 0; b < 8 && ps3_capture_breaks[b][1] != 0; b++) {
+                    printf("perf %u: recording broken by %u: %u times\n", n, ps3_capture_breaks[b][0], ps3_capture_breaks[b][1]);
+                    ps3_capture_breaks[b][0] = ps3_capture_breaks[b][1] = 0;
+                }
+            }
+            memset(ps3_twin_count, 0, sizeof(ps3_twin_count));
+            memset(ps3_twin_stat, 0, sizeof(ps3_twin_stat));
+        }
+        printf("perf %u: minimap rooms: %u copied; drawn: %u new, %u GX state, %u switches, %u a shape; %u wrong\n", n,
+               ps3_map_stat[0], ps3_map_stat[1], ps3_map_stat[2], ps3_map_stat[3], ps3_map_stat[4], ps3_map_stat[5]);
+        printf("perf %u: minimap copied %u KB per frame\n", n, ps3_map_bytes / 1024 / 120);
+        ps3_map_bytes = 0;
+        memset(ps3_map_stat, 0, sizeof(ps3_map_stat));
+        printf("perf %u: GX resets: %u copied, %u run, %u wrong\n", n, ps3_gx_repeat_stat[0], ps3_gx_repeat_stat[1],
+               ps3_gx_repeat_stat[2]);
+        memset(ps3_gx_repeat_stat, 0, sizeof(ps3_gx_repeat_stat));
+        ps3_mixer_profile_report(n, tb_ms, span);
+        {
+            uint32_t busy_us, jobs, errors;
+
+            ps3_spujob_stats(1, &busy_us, &jobs, &errors);
+            printf("perf %u: audio SPU: %u jobs, %u us busy per second, %u errors in all\n", n, jobs,
+                   (unsigned)(busy_us * 1000ull * tb_ms / span), errors);
+            ps3_spujob_stats(0, &busy_us, &jobs, &errors);
+            ps3_report_memory_free(n);
+            {
+                uint32_t f = frames ? frames : 1;
+                printf("perf %u: sky last: per frame: level draws %u (%u mix with what is behind, %u leave no depth), sky "
+                       "draws %u (%u write depth)\n", n, ps3_phase_count[0] / f, ps3_phase_count[1] / f,
+                       ps3_phase_count[2] / f, ps3_phase_count[3] / f, ps3_phase_count[4] / f);
+                memset(ps3_phase_count, 0, sizeof(ps3_phase_count));
+                {
+                    extern uint32_t ps3_cloud_stat[4];
+                    extern uint32_t ps3_picture_count[3];
+
+                    if (ps3_picture_count[0] != 0) {
+                        printf("perf %u: RSX pictures timed %u, over 14 ms %u, over 16.6 ms %u\n", n, ps3_picture_count[0],
+                               ps3_picture_count[1], ps3_picture_count[2]);
+                        memset(ps3_picture_count, 0, sizeof(ps3_picture_count));
+                    }
+
+                    if (ps3_cloud_stat[0] + ps3_cloud_stat[1] != 0) {
+                        printf("perf %u: clouds: %u frames in a layer (over %u K pixels), %u drawn as ever (%u us)\n", n,
+                               ps3_cloud_stat[0], ps3_cloud_stat[2] / 1000, ps3_cloud_stat[1], ps3_cloud_stat[3]);
+                    }
+                    memset(ps3_cloud_stat, 0, sizeof(ps3_cloud_stat));
+                    {
+                        extern uint32_t ps3_front_stat[4];
+
+                        if (ps3_front_stat[0] + ps3_front_stat[1] != 0) {
+                            printf("perf %u: low clouds: %u frames in a layer (%u us), %u drawn as ever (%u us)\n", n,
+                                   ps3_front_stat[0], ps3_front_stat[2], ps3_front_stat[1], ps3_front_stat[3]);
+                        }
+                        memset(ps3_front_stat, 0, sizeof(ps3_front_stat));
+                    }
+                }
+                {
+                    uint32_t in, kept, us, jobs, errs;
+
+                    ps3_spujob_cull_stats(&in, &kept);
+                    ps3_spujob_stats(2, &us, &jobs, &errs);
+                    printf("perf %u: culling SPU: per frame %u lists, %u triangles in, %u kept (%u%%), %u us; %u arena "
+                           "restarts, %u errors\n", n, ps3_cull_draws / f, in / f, kept / f, in ? kept * 100 / in : 0,
+                           us / f, ps3_cull_resets, errs);
+                    ps3_cull_draws = 0;
+                }
+                if (ps3_stage_frames != 0) {
+                    // The RSX's time by painter stage, most expensive first.
+                    static char line[1300];
+                    uint64_t total = 0;
+                    int k, len, id;
+
+                    for (id = 0; id < 102; id++) {
+                        total += ps3_stage_ns[id];
+                    }
+                    len = snprintf(line, sizeof(line), "perf %u: RSX stages ms/frame (%.2f in all):", n,
+                                   (double)total / 1e6 / ps3_stage_frames);
+                    for (k = 0; k < 26 && len < (int)sizeof(line) - 80; k++) {
+                        int best = 0;
+
+                        for (id = 1; id < 102; id++) {
+                            best = ps3_stage_ns[id] > ps3_stage_ns[best] ? id : best;
+                        }
+                        if (ps3_stage_ns[best] == 0) {
+                            break;
+                        }
+                        len += snprintf(line + len, sizeof(line) - len, " %.40s %.2f[%.1f]", ps3_stage_name(best),
+                                        (double)ps3_stage_ns[best] / 1e6 / ps3_stage_frames,
+                                        (double)ps3_stage_pixels[best] / ps3_stage_frames / 2073600.0);
+                        ps3_stage_ns[best] = 0;
+                    }
+                    puts(line);
+                    memset(ps3_stage_ns, 0, sizeof(ps3_stage_ns));
+                    memset(ps3_stage_pixels, 0, sizeof(ps3_stage_pixels));
+                    ps3_stage_frames = 0;
+                }
+                #define US(i) ((unsigned)(ps3_vtx_ticks[i] * 1000 / tb_ms / f))
+                printf("perf %u: vertex paths per frame: cache conversions %u us (%u lists, %u verts; stale %u, %u verts), "
+                       "large draws on the PPU %u us (%u, %u verts), batched %u us (%u, %u verts)\n", n,
+                       US(0), ps3_vtx_count[0] / f, ps3_vtx_verts[0] / f, ps3_vtx_stale / f, ps3_vtx_stale_verts / f,
+                       US(1), ps3_vtx_count[1] / f, ps3_vtx_verts[1] / f, US(2), ps3_vtx_count[2] / f, ps3_vtx_verts[2] / f);
+                #undef US
+                memset(ps3_vtx_ticks, 0, sizeof(ps3_vtx_ticks));
+                memset(ps3_vtx_verts, 0, sizeof(ps3_vtx_verts));
+                memset(ps3_vtx_count, 0, sizeof(ps3_vtx_count));
+                ps3_vtx_stale = ps3_vtx_stale_verts = 0;
+            }
+            printf("perf %u: job SPU: %u jobs, %u us per frame busy, %u errors in all; the GP waited for it %u times, "
+                   "%u us per frame\n", n, jobs / (frames ? frames : 1), busy_us / (frames ? frames : 1), errors,
+                   gp_job_waits / (frames ? frames : 1),
+                   (unsigned)(gp_job_wait_ticks * 1000ull / tb_ms / (frames ? frames : 1)));
+            gp_job_waits = gp_job_wait_ticks = 0;
+            {
+                const uint32_t f = frames ? frames : 1;
+
+                ps3_spujob_stats(4, &busy_us, &jobs, &errors);
+                printf("perf %u: matrix SPU: per frame %u jobs, %u matrices, %u us (%u matrices on the main thread); %u "
+                       "errors; the GP waited %u times, %u us; checked %u, %u wrong\n", n, jobs / f, ps3_mtx_stat[0] / f,
+                       busy_us / f, ps3_mtx_stat[1] / f, errors, gp_mtx_waits / f,
+                       (unsigned)(gp_mtx_wait_ticks * 1000ull / tb_ms / f), ps3_mtx_stat[2], ps3_mtx_stat[3]);
+                memset(ps3_mtx_stat, 0, sizeof(ps3_mtx_stat));
+                gp_mtx_waits = gp_mtx_wait_ticks = 0;
+            }
+        }
         ps3_game_profile_report(n, frames, tb_ms);
         last_hits = ps3_prof.list_hits;
         last_builds = ps3_prof.list_builds;
@@ -416,3 +755,41 @@ void ps3_perf_heartbeat(void)
     last_spu_ppe = ps3_prof.spu_ppe;
     last_spu_waits = ps3_prof.spu_waits;
 }
+
+// The main loop shows no frame (ps3/lab.cpp's watchdog): where the renderer's threads are.
+void ps3_gx_stall_report(unsigned seconds)
+{
+    GpStats gp;
+    GxRsxStats rsx;
+
+    gp_get_stats(&gp);
+    gx_rsx_get_stats(&rsx);
+    printf("lab: STALL %u s without a frame: main waits %u (0 not in GX, 2 GP to drain the ring, 3 an EFB copy), ring "
+           "space wait %u; GP waits %u (0 working, 1 ring data, 2 a flip, 3 an RSX label), GP step %s, opcode %02x, "
+           "draw %u; totals: %u GX draws, %u presents\n",
+           seconds, ps3_diag.main_wait, ps3_diag.ring_space_wait, ps3_diag.gp_wait,
+           ps3_diag.gp_site != NULL ? ps3_diag.gp_site : "-", ps3_diag.gp_op, ps3_diag.gp_draw, gp.draws, rsx.presents);
+    {
+        extern volatile int ps3_where[8], ps3_where_depth, ps3_where_step;
+        static const char* const kinds[4] = { "runs", "draws", "created", "deleted" };
+        int i;
+        const int n = ps3_where_depth < 8 ? ps3_where_depth : 8;
+
+        printf("lab: STALL main thread inside %d processes (step %d):", ps3_where_depth, ps3_where_step);
+        for (i = 0; i < n; i++) {
+            printf(" [%s profile %d]", kinds[(ps3_where[i] >> 16) & 3], ps3_where[i] & 0xFFFF);
+        }
+        printf("\n");
+    }
+}
+
+// Lab A/B switches (ps3/debug_menu.cpp `opt`): each turns one piece of work off (or the late sync on), so a run on
+// a console measures what that piece costs before anything is rewritten for it.
+volatile int ps3_opt_zcomp = 0; // the depth buffer compressed (takes effect when the EFB is tiled again)
+volatile int ps3_opt_prepass = 0; // the solid level's depth before its colour
+volatile int ps3_opt_skylast = 2; // the sky after the solid level, only where nothing covers it
+volatile int ps3_opt_mix_spu = 1, ps3_opt_mix_check = 0; // the mixer on the audio SPU; check: both, compared
+volatile int ps3_opt_grass_spu = 1; // the grass blades on the job SPU (0: on the main thread)
+volatile int ps3_opt_grass = 1, ps3_opt_flower = 1, ps3_opt_minimap = 1, ps3_opt_mixer = 1, ps3_opt_latesync = 0;
+// Bytes of commands that gather before a display list call wakes the GP (0 every call); matrices written whole.
+volatile int ps3_opt_gxbatch = 1024, ps3_opt_wholeload = 1;

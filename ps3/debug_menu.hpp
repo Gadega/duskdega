@@ -6,6 +6,9 @@
 // L3 takes a screenshot at any time. Everything runs on the game's main thread except the PNG writer.
 namespace ps3::menu {
 
+// A short message on the screen (lab recordings).
+void notify(const char* text);
+
 // Port 0's pad, once per PADRead: runs the menu and the L3 screenshot key. Clears status while the menu
 // has the pad, so the game does not see menu presses.
 void onPad(u16 digital1, u16 digital2, PADStatus& status);
